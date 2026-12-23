@@ -21,6 +21,7 @@ import wing_tables
 import engine
 import prop_coupling
 import landing_gear
+import ground_effect
 
 
 # Modelled on Cessna 172
@@ -106,6 +107,8 @@ class Airplane:
 
   coupling = prop_coupling.PropCoupling()
   gear = landing_gear.LandingGear()
+  ground_effect = ground_effect.GroundEffectModel()
+  ground_effect_enabled = True  # disable for out-of-ground-effect comparisons
 
   # Moments of inertia in the three axes
   # Controls acceleration of rotation for each axis
@@ -523,6 +526,19 @@ class Airplane:
     #(CoL, CoD) = self.calc_coefficients()
     #print(f"OLD CoL, CoD     :  {CoL:.3f}, {CoD:.3f}")
     (CoL, CoD, CoM) = self.lookup_coefficients()
+    # Ground effect depends on wing altitude and bank, not wheel state.
+    # Apply to the static lift/drag polar before adding tail/rate/propwash
+    # derivatives so those existing effects are not multiplied twice.
+    ge = self.ground_effect.evaluate(
+        self.z_world, self.body_to_world_matrix(), self.wingspan,
+        self.wing_area, self.mac, self.alpha, self.beta, CoL) if (
+        self.ground_effect_enabled) else ground_effect.GroundEffect(self.z_world, 1.)
+    CoL += ge.dcl
+    CoD += ge.dcd
+    CoM += ge.dcm
+    print(f"Ground effect: wing h={ge.wing_height:.2f} m "
+          f"induced factor={ge.induced_factor:.3f} "
+          f"dCL={ge.dcl:+.3f} dCD={ge.dcd:+.3f} dCm={ge.dcm:+.3f}")
     phat, qhat, rhat = self.nondimensional_rates()
     da, de, dr = self.control_deflections()
 
@@ -534,8 +550,8 @@ class Airplane:
 
     # Side-force and moment coefficients before the rudder contribution.
     CY = self.CY_beta * self.beta + self.CY_p * phat + self.CY_r * rhat + self.CY_da * da
-    Cl = self.Cl_beta * self.beta + self.Cl_p * phat + self.Cl_r * rhat + self.Cl_da * da
-    Cn = self.Cn_beta * self.beta + self.Cn_p * phat + self.Cn_r * rhat + self.Cn_da * da
+    Cl = self.Cl_beta * self.beta + self.Cl_p * phat + self.Cl_r * rhat + self.Cl_da * da + ge.droll
+    Cn = self.Cn_beta * self.beta + self.Cn_p * phat + self.Cn_r * rhat + self.Cn_da * da + ge.dyaw
 
     q = 0.5 * self.rho * self.tas * self.tas  # Dynamic pressure
     qS = q * self.wing_area

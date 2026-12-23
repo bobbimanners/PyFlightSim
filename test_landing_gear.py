@@ -10,6 +10,7 @@ import unittest
 import convert
 import engine
 import landing_gear
+import ground_effect
 import prop_coupling
 import wing_tables
 
@@ -88,7 +89,8 @@ class AirframeGearTests(unittest.TestCase):
     airplane = next(n for n in tree.body if isinstance(n, ast.ClassDef)
                     and n.name == 'Airplane')
     ns = dict(math=math, convert=convert, engine=engine, wing_tables=wing_tables,
-              prop_coupling=prop_coupling, landing_gear=landing_gear)
+              prop_coupling=prop_coupling, landing_gear=landing_gear,
+              ground_effect=ground_effect)
     exec(compile(ast.Module(body=[airplane], type_ignores=[]), str(path), 'exec'), ns)
     cls.Airplane = ns['Airplane']
 
@@ -136,6 +138,32 @@ class AirframeGearTests(unittest.TestCase):
     self.assertEqual(a.ground_mode, a.mode_fullgnd)
     self.assertLess(abs(a.z_d_world), .1)
     self.assertGreater(a.x_d, 15)
+
+  def test_ground_effect_before_wheel_contact(self):
+    # Same airborne attitude, speed and engine state, with and without
+    # ground effect. The enabled model must increase vertical velocity
+    # before a tyre touches the runway, without an artificial force at V=0.
+    results = []
+    for enabled in (False, True):
+      a = self.plane()
+      a.ground_effect_enabled = enabled
+      a.z_world = 2.0
+      a.pitch = math.radians(7)
+      a.ground_mode = a.mode_air
+      a.x_d, a.y_d, a.z_d = a.transpose_vec(a.body_to_world_matrix(), (30, 0, 0))
+      self.step(a)
+      self.assertFalse(a.gear_loads.contacts)
+      results.append(a.z_d_world)
+    self.assertGreater(results[1], results[0])
+    stationary = []
+    for enabled in (False, True):
+      a = self.plane()
+      a.ground_effect_enabled = enabled
+      a.z_world = 2.0
+      a.ground_mode = a.mode_air
+      self.step(a)
+      stationary.append((a.x_d, a.y_d, a.z_d, a.pitch_d))
+    self.assertEqual(stationary[0], stationary[1])
 
   def test_takeoff_with_scripted_controls(self):
     a = self.plane()

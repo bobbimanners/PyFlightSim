@@ -90,13 +90,31 @@ clearance points, determine crashes.
 parked; the camera has an approximate eye-height offset above the CG.
 `landing_gear.py` contains the estimated suspension/tyre constants.
 Wheelbase and track come from the bundled C172 reference. The runway is
-still flat, with no wheel rotational state, anti-skid or ground effect.
+still flat, with no wheel rotational state or anti-skid.
 
 Headless regression tests (including scripted takeoff and touchdown):
 
 ```
 python3 -m unittest -v
 ```
+
+## Ground effect
+
+Wing height above the runway (including pitch and bank) continuously
+modifies the static lift/drag coefficients. The induced-drag factor
+follows an empirical fit to the FAA handbook's constant-lift ground
+effect figures. Only the induced component of the existing drag polar
+is corrected; profile drag is unchanged. A finite-wing lift-slope
+correction increases lift at a given angle of attack, reduced downwash
+changes the tail lift and pitching moment, and unequal left/right
+wing height contributes roll and yaw moments.
+
+The wing height and tail downwash sensitivity are estimates; the effect
+fades out at large angles of attack, sideslip or bank. It does not
+modify propeller aerodynamics or simulate unsteady wake/ground interaction.
+Set `Airplane.ground_effect_enabled = False` in `flight` for an A/B
+comparison. The console prints the wing height, induced-drag factor
+and coefficient increments.
 
 ## Other
 
