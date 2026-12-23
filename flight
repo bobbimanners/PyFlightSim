@@ -228,7 +228,7 @@ class Airplane:
     self.fuel_left  = self.init_tank_fill * self.fuel_capacity / 2 # Litres
     self.fuel_right = self.init_tank_fill * self.fuel_capacity / 2 # Litres
     self.rho = self.rho_0
-    self.engine = engine.PistonEngine(self.frame_int)
+    self.engine = engine.PistonEngine(self.delta_t)
     self.run()
 
   # Calculate CoL and CoD values
@@ -527,6 +527,24 @@ class Airplane:
     self.z_d_world = vu
     self.z_world += dt * vu
 
+  # Advance the engine and fuel system at the physics timestep.
+  def update_engine(self):
+    self.update_airspeeds()
+    fuel = self.fuel_left + self.fuel_right
+    self.rpm, self.thrust, self.fuel_flow, self.egt = self.engine.update(
+        self.x_d, self.throttle, self.mixture, self.starter, self.rho,
+        self.z_world, fuel)
+    self.starter = False
+
+    # Integrate mass flow over simulated time and convert kg to litres.
+    # Both tanks feed the engine; use the other tank when one runs dry.
+    burn = convert.lbstokgs(self.fuel_flow) * self.delta_t / (3600 * self.fuel_density)
+    left = min(self.fuel_left, burn / 2)
+    right = min(self.fuel_right, burn - left)
+    left = min(self.fuel_left, burn - right)
+    self.fuel_left = max(0.0, self.fuel_left - left)
+    self.fuel_right = max(0.0, self.fuel_right - right)
+
   # Update simulation one time step
   def update(self):
  
@@ -796,15 +814,9 @@ class Airplane:
       t1 = pygame.time.get_ticks() 
 
       if self.slew_mode == False:
-        (self.rpm, self.thrust, self.fuel_flow, self.egt) = self.engine.update(self.x_d, self.throttle, self.mixture, self.starter, self.rho, self.z_world, self.fuel_left + self.fuel_right)
-        self.starter = False
-
-        ff = convert.lbstokgs(self.fuel_flow) / (60 * 60) # kg/s
-        self.fuel_left  -= (ff / 2) / self.fuel_density
-        self.fuel_right -= (ff / 2) / self.fuel_density
-
-        t2 = pygame.time.get_ticks() 
+        t2 = pygame.time.get_ticks()
         for i in range(0, self.intervals_per_frame):
+          self.update_engine()
           self.update()
       else:
         t2 = t1
