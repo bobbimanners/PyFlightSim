@@ -20,6 +20,7 @@ import convert
 import wing_tables
 import engine
 import prop_coupling
+import landing_gear
 
 
 # Modelled on Cessna 172
@@ -104,6 +105,7 @@ class Airplane:
   g               = 9.81                # Acceleration due to gravity m/s^2
 
   coupling = prop_coupling.PropCoupling()
+  gear = landing_gear.LandingGear()
 
   # Moments of inertia in the three axes
   # Controls acceleration of rotation for each axis
@@ -129,8 +131,9 @@ class Airplane:
   
   # Wheels on the ground?
   mode_air     = 0 # All wheels airborne
-  mode_fullgnd = 1 # All wheels on ground
-  mode_maingnd = 2 # Main wheels on ground, nose gear airborne
+  mode_fullgnd = 1 # Nose and at least one main wheel on ground
+  mode_maingnd = 2 # Main wheel(s) on ground, nose gear airborne
+  mode_nosegnd = 3 # Nose wheel only
   ground_mode = mode_fullgnd
 
   ############################################################################
@@ -145,7 +148,9 @@ class Airplane:
   mixture    = 1.0   # Mixture lever position (0 -> +1)
   elevator_trim = 0.0 # Effective neutral elevator deflection, nose-up positive (rad)
   pbrake     = True  # Parking brake
-  brake      = False # Wheel brakes
+  brake      = False # Both main-wheel brakes
+  brake_left = False # Independent left main-wheel brake
+  brake_right = False # Independent right main-wheel brake
   starter    = False # Engine starter
   autorudder = True  # If True then automatically set rudder for balanced turn
 
@@ -166,7 +171,7 @@ class Airplane:
   # Linear positions in world frame of reference
   n_world    = 3000.0 # North
   e_world    = 0.0   # East
-  z_world    = 0.0   # Altitude in metres
+  z_world    = landing_gear.LandingGear.rest_cg_height # CG height above datum (m)
   z_d_world  = 0.0   # Rate of climb in metres / s
  
   # Linear velocities in aircraft frame of reference
@@ -205,8 +210,6 @@ class Airplane:
   # These are tuned by hand to obtain the desired flight characteristics
   ############################################################################
 
-  steer_sens      = 0.05  # Nosewheel steering sensitivity (on ground)
-
   # Autorudder control time constants (seconds). Separate sideslip
   # correction and yaw-rate response to avoid one-timestep bang-bang control.
   autorudder_slip_tau = 1.0
@@ -230,6 +233,8 @@ class Airplane:
 
     self.fuel_left  = self.init_tank_fill * self.fuel_capacity / 2 # Litres
     self.fuel_right = self.init_tank_fill * self.fuel_capacity / 2 # Litres
+    self.mass = self.empty_mass + self.pax_mass + (self.fuel_left + self.fuel_right)*self.fuel_density
+    self.z_world = self.gear.initial_height(self.mass)
     self.rho = self.rho_0
     self.engine = engine.PistonEngine(self.delta_t)
     self.run()
@@ -277,98 +282,49 @@ class Airplane:
       com += dcom * self.flap / 3
     return (col, cod, com)
   
-  # Determine if encounter with the ground is a crash or a landing
-  def is_okay_landing(self):
-    pitch_min = (-5 / 180) * math.pi  # Any less and we bust the prop/nosegear
-    pitch_max = (35 / 180) * math.pi  # Any more and it's a tail-strike
-    roll_lim  = (20 / 180) * math.pi  # Any more and wingtip hits the ground
-    slip_lim  = 5                     # Sideslip limit in m/s^2
-    vrate_lim = 5                     # Max vert speed (~1000fpm)
-    ret = True
-    if self.pitch < pitch_min:
-      print("Prop or nose-gear got damaged")
-      ret = False
-    elif self.pitch > pitch_max:
-      print("Tail-strike")
-      ret = False
-    if math.fabs(self.roll) > roll_lim:
-      print("Too much roll")
-      ret = False
-    if math.fabs(self.y_d) > slip_lim:
-      print("Too much sideslip")
-      ret = False
-    if self.z_d_world < -vrate_lim:
-      print("Vertical speed too high")
-      ret = False
-    return ret
-  
-  # Handle all interactions with the ground
+  # Add individual wheel contact forces and moments to the same equations
+  # used in flight. No velocity projection or forced pitch/yaw/roll rates.
   def handle_ground(self):
-    # Elevation of terrain assumed to be z_world==0 everywhere.
-    if self.z_world < 1e-3:
-      if self.ground_mode == self.mode_air:
-        # Were in the air, now on the ground
-        if self.is_okay_landing():
-          print('Landing!')
-          # TODO Additional landing logic, bounce etc.
-        else:
-          print('C R A S H')
-          return False
-  
-      # We are on the ground
-      # Simple model assumes either all wheels on ground, or both main gear only
-      print("On ground")
-      if self.pitch <= (4 / 180) * math.pi:
-        self.ground_mode = self.mode_fullgnd
-        print("All wheels on ground")
-        # All wheels on the ground
-        # Moment to pitch to horizontal due to nose and main gear
-        self.pitch_dd -= (0.5 * self.pitch + 1.0 * self.pitch_d)
-        # Moment due to nose wheel is on the ground. This prevents pitch < 0.
-        if self.pitch < 0:
-          self.pitch_dd -= 4.0 * self.pitch
-        max_brake_force = 4000 # Max brake force in N
-        # Nose wheel steering
-        self.yaw_d = self.rudder * self.steer_sens * self.x_d
+    loads = self.gear.evaluate(
+        self.z_world, self.body_to_world_matrix(),
+        (self.x_d, self.y_d, self.z_d),
+        (self.roll_d, self.pitch_d, self.yaw_d),
+        self.mass, (self.roll_moi, self.pitch_moi, self.yaw_moi),
+        (self.x_dd, self.y_dd, self.z_dd),
+        (self.roll_dd, self.pitch_dd, self.yaw_dd), self.delta_t,
+        self.rudder, (self.brake or self.pbrake or self.brake_left,
+                      self.brake or self.pbrake or self.brake_right))
+    self.gear_loads = loads
+    if loads.crash:
+      print("C R A S H: " + loads.crash)
+      return False
 
-      elif self.pitch <= (45 / 180) * math.pi:
-        self.ground_mode = self.mode_maingnd
-        print("Main wheels on ground")
-        # Main wheels on the ground, but nosewheel airborne.
-        # No nose wheel steering. Can pitch up and down.
-        # Moment due to main gear (so nose eventually drops as airspeed is bled off)
-        self.pitch_dd -= (0.5 * self.pitch + 1.0 * self.pitch_d)
-        max_brake_force = 2500 # Max brake force in N (less effective with just main gear)
-        # TODO: Maybe implement pitch down moment if braking in this state
-      else:
-        print("Tailstrike!")
-        return False
-  
-      if self.pbrake == True:
-        print("** PBRAKE **")
-      if self.brake == True:
-        print("** BRAKE **")
-      brake_force = 0
-      if (self.pbrake == True or self.brake == True):
-        if self.x_d > 1e-3:
-          brake_force = max_brake_force
-        elif self.x_d < -1e-3:
-          brake_force = -max_brake_force
-  
-      # Braking is an extra force; preserve the gravity components.
-      # The wheel constraints are applied in world coordinates after rotation.
-      self.x_dd -= brake_force / self.mass
-      
-      # Roll to horizontal due to oleos uncompressing on left and right main gear
-      self.roll_dd -= (5.0 * self.roll + 2.5 * self.roll_d)
-  
+    contacts = {c.wheel.name for c in loads.contacts if c.normal > 0}
+    old_mode = self.ground_mode
+    if not contacts:
+      self.ground_mode = self.mode_air
+    elif "nose" not in contacts:
+      self.ground_mode = self.mode_maingnd
+    elif len(contacts) == 1:
+      self.ground_mode = self.mode_nosegnd
     else:
-      if self.ground_mode != self.mode_air:
-        self.ground_mode = self.mode_air
-        print("Takeoff!")
-  
+      self.ground_mode = self.mode_fullgnd
+    if old_mode == self.mode_air and contacts:
+      print("Touchdown!")
+    elif old_mode != self.mode_air and not contacts:
+      print("Wheels unloaded")
+
+    self.x_dd += loads.force[0]/self.mass
+    self.y_dd += loads.force[1]/self.mass
+    self.z_dd += loads.force[2]/self.mass
+    self.roll_dd += loads.moments[0]/self.roll_moi
+    self.pitch_dd += loads.moments[1]/self.pitch_moi
+    self.yaw_dd += loads.moments[2]/self.yaw_moi
+    if contacts:
+      print("Wheel loads (N): " + ", ".join(
+          f"{c.wheel.name}={c.normal:.0f}" for c in loads.contacts))
     return True
-  
+
   # Air data derived from the physical body-axis velocities (still air).
   # IAS is approximated by EAS: no instrument or compressibility correction.
   def update_airspeeds(self):
@@ -508,14 +464,6 @@ class Airplane:
     # Transform the force-updated velocity through the OLD attitude.
     # The new attitude changes its body components, not its world vector.
     vn, ve, vu = self.mat_vec(old_attitude, velocity)
-
-    # Simple wheel constraints are expressed in world axes, not body axes:
-    # no downward motion or lateral movement across the wheels.
-    if self.ground_mode != self.mode_air:
-      ch, sh = math.cos(self.hdg), math.sin(self.hdg)
-      along = vn * ch + ve * sh
-      vn, ve = along * ch, along * sh
-      vu = max(0.0, vu)
 
     self.x_d, self.y_d, self.z_d = self.transpose_vec(attitude, (vn, ve, vu))
 
@@ -683,8 +631,7 @@ class Airplane:
     print(f"Speeds      :  {self.x_d:.2f}, {self.y_d:.2f}, {self.z_d:.2f}")
 
     self.t = self.t + self.delta_t
-  
-    self.z_world = self.z_world if self.z_world > 0 else 0.0
+
 
   def run(self):
     clock = pygame.time.Clock()
@@ -724,7 +671,8 @@ class Airplane:
             elif event.key == pygame.K_h:
               self.e_world += self.slew_metres
             elif event.key == pygame.K_MINUS:
-              self.z_world -= self.slew_metres
+              self.z_world = max(self.gear.initial_height(self.mass),
+                                 self.z_world - self.slew_metres)
             elif event.key == pygame.K_EQUALS:
               self.z_world += self.slew_metres
             elif event.key == pygame.K_r:
@@ -804,6 +752,10 @@ class Airplane:
             self.pbrake = True if self.pbrake == False else False
           elif event.key == pygame.K_SPACE:
             self.brake = True
+          elif event.key == pygame.K_COMMA:
+            self.brake_left = True
+          elif event.key == pygame.K_PERIOD:
+            self.brake_right = True
           elif event.key == pygame.K_s:
             if event.mod & pygame.KMOD_LCTRL == False:
               self.starter = True
@@ -835,6 +787,10 @@ class Airplane:
         if event.type == pygame.KEYUP:
           if event.key == pygame.K_SPACE:
             self.brake = False
+          elif event.key == pygame.K_COMMA:
+            self.brake_left = False
+          elif event.key == pygame.K_PERIOD:
+            self.brake_right = False
 
       t1 = pygame.time.get_ticks() 
 

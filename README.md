@@ -74,7 +74,29 @@ python3 -m unittest -v test_powerplant test_prop_coupling
 
 ## Brakes
 
-`P` toggles the parking brake.  Holding down `SPACE` will engage the wheel brakes.
+`P` toggles the parking brake.  Holding down `SPACE` will engage both main-wheel brakes. Hold `,` for the left brake or `.` for the right brake (differential braking).
+
+## Landing gear and ground handling
+
+Three separate spring/damper contacts act on the rigid body, with
+steerable nose wheel, rolling resistance, load-dependent tyre friction
+and independently braked main wheels. The contact forces act at the
+runway and create pitch, roll and yaw moments; there are no artificial
+velocity constraints or forced ground attitude. Gear compression and
+load limits, plus approximate propeller, wingtip, tail and belly
+clearance points, determine crashes.
+
+`z_world` now means the CG height above the runway datum, including when
+parked; the camera has an approximate eye-height offset above the CG.
+`landing_gear.py` contains the estimated suspension/tyre constants.
+Wheelbase and track come from the bundled C172 reference. The runway is
+still flat, with no wheel rotational state, anti-skid or ground effect.
+
+Headless regression tests (including scripted takeoff and touchdown):
+
+```
+python3 -m unittest -v
+```
 
 ## Other
 
