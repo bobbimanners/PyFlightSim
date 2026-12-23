@@ -53,11 +53,45 @@ class Airplane:
   wing_area       = 16.17               # Cessna 172 wing area m^2
   wingspan        = 11.0                # Cessna 172 wingspan in metres
 
-  # Static lateral/directional stability derivatives (per radian).
-  # Cessna 172 data, Table 2: https://doi.org/10.1371/journal.pone.0165017
-  CY_beta         = -0.310              # Side force due to sideslip
-  Cl_beta         = -0.089              # Dihedral effect
-  Cn_beta         =  0.065              # Weathercock stability
+  # Cessna 172 stability/control derivatives, Table 2:
+  # https://doi.org/10.1371/journal.pone.0165017
+  # Angle/control derivatives are per radian; rate derivatives multiply
+  # nondimensional body rates p*b/(2V), q*c/(2V), r*b/(2V).
+  # Keep the nonlinear static CL, CD and Cm from wing_tables.py.
+  CL_q            =  3.9
+  CL_de           =  0.43
+  CD_de           =  0.06
+  Cm_q            = -12.4
+  Cm_de           = -1.28
+
+  CY_beta         = -0.310
+  CY_p            = -0.037
+  CY_r            =  0.210
+  CY_da           =  0.0
+  CY_dr           =  0.187
+
+  Cl_beta         = -0.089
+  Cl_p            = -0.470
+  Cl_r            =  0.096
+  Cl_da           = -0.178
+  Cl_dr           =  0.0147
+
+  Cn_beta         =  0.065
+  Cn_p            = -0.030
+  Cn_r            = -0.099
+  # Table 2 gives -0.053, which with its Cl_da sign produces proverse yaw.
+  # Use JSBSim c172p Cnda=-0.0053 with the opposite aileron convention
+  # (JSBSim ClDa is positive); hence +0.0053 here, giving adverse yaw.
+  # https://github.com/JSBSim-Team/jsbsim/blob/master/aircraft/c172p/c172p.xml
+  Cn_da           =  0.0053
+  Cn_dr           = -0.0657
+
+  # Surface limits from References/Cessna172-FlightSimulationData.pdf p.7.
+  # Aileron is an effective differential deflection (20 up / 15 down).
+  aileron_max     = math.radians(17.5)
+  elevator_up     = math.radians(28.0)
+  elevator_down   = math.radians(23.0)
+  rudder_max      = math.radians(17.7)
   mac             = 1.49                # Mean chord in m
   rho_0           = 1.225               # Density of air in kg/m^3 at sea level
   g               = 9.81                # Acceleration due to gravity m/s^2
@@ -162,22 +196,12 @@ class Airplane:
   # These are tuned by hand to obtain the desired flight characteristics
   ############################################################################
 
-  # Control sensitivities
-  pitch_elev_sens = 15.0  # Elevator effect on pitch
-  roll_ail_sens   = 6.00  # Aileron effect on roll
-  roll_rudd_sens  = 3.00  # Rudder effect on roll
-  yaw_rudd_sens   = 8.00  # Rudder effect on yaw
-  yaw_adverse     = 20.0  # Adverse yaw - yaw sensitivity to roll-rate
   steer_sens      = 0.05  # Nosewheel steering sensitivity (on ground)
-  
-  # Resistance to rotation in the three axes
-  # Controls rate of rotation for each axis
-  roll_drag       = 20.0
-  pitch_drag      = 20.0
-  yaw_drag        = 20.0
-  
-  # Autorudder sideslip correction time constant (seconds)
+
+  # Autorudder control time constants (seconds). Separate sideslip
+  # correction and yaw-rate response to avoid one-timestep bang-bang control.
   autorudder_slip_tau = 1.0
+  autorudder_yaw_tau  = 0.25
 
   ############################################################################
 
@@ -345,6 +369,26 @@ class Airplane:
     self.ias = self.tas * math.sqrt(self.rho / self.rho_0)
     return vel_xz
 
+  # Convert normalized pilot controls into physical deflections.
+  # Positive pilot commands mean right roll, nose up, nose right.
+  # The source derivatives use the opposite deflection sign in each case.
+  def control_deflections(self):
+    a = max(-1.0, min(1.0, self.aileron))
+    e = max(-1.0, min(1.0, self.elevator))
+    r = max(-1.0, min(1.0, self.rudder))
+    return (-a * self.aileron_max,
+            -e * (self.elevator_up if e >= 0.0 else self.elevator_down),
+            -r * self.rudder_max)
+
+  def nondimensional_rates(self):
+    # Regularize smoothly in the very-low-speed region where the linear
+    # aerodynamic derivatives are not valid. Dynamic pressure still tends
+    # to zero, so there are no artificial aerodynamic moments at rest.
+    inv_2V = 0.5 / max(self.tas, 1.0)
+    return (self.roll_d * self.wingspan * inv_2V,
+            self.pitch_d * self.mac * inv_2V,
+            self.yaw_d * self.wingspan * inv_2V)
+
   # Resolve wind-axis forces into body axes (forward, right, up).
   # Drag acts against the air-relative velocity, lift is perpendicular to
   # the velocity in the body x-z plane, and side force completes the
@@ -496,78 +540,72 @@ class Airplane:
     #(CoL, CoD) = self.calc_coefficients()
     #print(f"OLD CoL, CoD     :  {CoL:.3f}, {CoD:.3f}")
     (CoL, CoD, CoM) = self.lookup_coefficients()
-    print(f"CoL, CoD, CoM    :  {CoL:.3f}, {CoD:.3f}, {CoM:.3f}")
-  
+    phat, qhat, rhat = self.nondimensional_rates()
+    da, de, dr = self.control_deflections()
+
+    # Nonlinear static tables plus linear perturbations around normal flight.
+    # Do not add CL_alpha or Cm_alpha again: these are in the static tables.
+    CoL += self.CL_q * qhat + self.CL_de * de
+    CoD = max(0.0, CoD + self.CD_de * de)
+    CoM += self.Cm_q * qhat + self.Cm_de * de
+
+    # Side-force and moment coefficients before the rudder contribution.
+    CY = self.CY_beta * self.beta + self.CY_p * phat + self.CY_r * rhat + self.CY_da * da
+    Cl = self.Cl_beta * self.beta + self.Cl_p * phat + self.Cl_r * rhat + self.Cl_da * da
+    Cn = self.Cn_beta * self.beta + self.Cn_p * phat + self.Cn_r * rhat + self.Cn_da * da
+
     q = 0.5 * self.rho * self.tas * self.tas  # Dynamic pressure
-  
-    #
-    # Note: We are computing forces and accelerations in the aircraft frame of reference,
-    # which is non-inertial.  We will correct for this further down ...
-    #
-  
-    # Aerodynamic force magnitudes in wind axes.
-    # The calibrated drag table now represents the entire aircraft.
-    L           = CoL * q * self.wing_area
-    D           = max(0.0, CoD * q * self.wing_area)
-    W           = self.mass * self.g
-    Y           = q * self.wing_area * self.CY_beta * self.beta
-    Fx, Fy, Fz  = self.resolve_aero_forces(L, D, Y, vel_xz)
-
-    print(f"Forces      :  L={L:.1f}, W={W:.1f}, T={self.thrust:.1f}, D={D:.1f}, Y={Y:.1f}")
-    print(f"Body aero   :  Fx={Fx:.1f}, Fy={Fy:.1f}, Fz={Fz:.1f}")
-
-    # Physical accelerations in aircraft body axes, before the reference
-    # frame changes in integrate_motion(). Thrust is still axial and
-    # gravity is resolved from the local vertical.
-    self.x_dd = (self.thrust + Fx - W * math.sin(self.pitch)) / self.mass
-    self.y_dd = (Fy + W * math.cos(self.pitch) * math.sin(self.roll)) / self.mass
-    self.z_dd = (Fz - W * math.cos(self.pitch) * math.cos(self.roll)) / self.mass
-  
-    #
-    # Angular acceleration due to control inputs, in aircraft frame of reference
-    #
-  
-    # Static aerodynamic moment terms due to sideslip, before multiplication by q.
-    roll_beta = self.wing_area * self.wingspan * self.Cl_beta * self.beta
-    yaw_beta  = self.wing_area * self.wingspan * self.Cn_beta * self.beta
+    qS = q * self.wing_area
+    qSb = qS * self.wingspan
+    L = CoL * qS
+    D = CoD * qS
+    W = self.mass * self.g
 
     # Euler rigid-body equations for principal moments of inertia.
-    # roll_d, pitch_d and yaw_d use conventional positive p, q, r signs.
-    # Treat the inertia tensor as diagonal (no products of inertia).
     roll_inertia = (self.pitch_moi - self.yaw_moi) * self.pitch_d * self.yaw_d / self.roll_moi
     pitch_inertia = (self.yaw_moi - self.roll_moi) * self.yaw_d * self.roll_d / self.pitch_moi
     yaw_inertia = (self.roll_moi - self.pitch_moi) * self.roll_d * self.pitch_d / self.yaw_moi
 
     # Autorudder: y_dot = Fy/m - yaw_d*x_d - roll_d*z_d.
-    # Choose a yaw rate which drives lateral velocity towards zero.
-    if self.autorudder == True and self.x_d > 1e-3 and self.z_world > 10 and q > 1e-6:
-      yaw_d_target = (self.y_dd - self.roll_d * self.z_d
-                      + self.y_d / self.autorudder_slip_tau) / self.x_d
-      yaw_dd_target = (yaw_d_target - self.yaw_d) / self.delta_t
+    # Solve for rudder deflection, allowing for its influence on BOTH side
+    # force and yawing moment. The target is yaw_dd=(r_target-r)/tau.
+    if self.autorudder and self.x_d > 1e-3 and self.z_world > 10 and q > 1e-6:
+      cb = vel_xz / self.tas
+      sb = self.y_d / self.tas
+      y_dd_base = (-D * sb + qS * CY * cb
+                   + W * math.cos(self.pitch) * math.sin(self.roll)) / self.mass
+      r_target = (y_dd_base - self.roll_d * self.z_d
+                  + self.y_d / self.autorudder_slip_tau) / self.x_d
+      rdot_base = qSb * Cn / self.yaw_moi + yaw_inertia
+      rdot_dr = qSb * self.Cn_dr / self.yaw_moi
+      rtarget_dr = qS * self.CY_dr * cb / (self.mass * self.x_d)
+      tau = self.autorudder_yaw_tau
+      denom = tau * rdot_dr - rtarget_dr
+      if abs(denom) > 1e-9:
+        dr = (r_target - self.yaw_d - tau * rdot_base) / denom
+        dr = max(-self.rudder_max, min(self.rudder_max, dr))
+        self.rudder = -dr / self.rudder_max
 
-      # Invert the yaw equation, including weathercock moment and inertial coupling.
-      self.rudder = (((yaw_dd_target - yaw_inertia) * self.yaw_moi) / q
-                     + self.yaw_adverse * self.roll_d
-                     + self.yaw_drag * self.yaw_d
-                     - yaw_beta) / self.yaw_rudd_sens
-      self.rudder = max(-1.0, min(1.0, self.rudder))
+    CY += self.CY_dr * dr
+    Cl += self.Cl_dr * dr
+    Cn += self.Cn_dr * dr
+    print(f"CoL, CoD, CoM    :  {CoL:.3f}, {CoD:.3f}, {CoM:.3f}")
+    print(f"CY, Cl, Cn       :  {CY:.3f}, {Cl:.3f}, {Cn:.3f}")
 
-    # Roll angular acceleration ... (dihedral responds to sideslip, not bank)
-    self.roll_dd = (self.roll_ail_sens * self.aileron +
-                    self.roll_rudd_sens * self.rudder -
-                    self.roll_drag * self.roll_d +
-                    roll_beta) * q / self.roll_moi + roll_inertia
+    # Aerodynamic forces in wind axes, transformed to body axes.
+    Y = qS * CY
+    Fx, Fy, Fz = self.resolve_aero_forces(L, D, Y, vel_xz)
+    print(f"Forces      :  L={L:.1f}, W={W:.1f}, T={self.thrust:.1f}, D={D:.1f}, Y={Y:.1f}")
+    print(f"Body aero   :  Fx={Fx:.1f}, Fy={Fy:.1f}, Fz={Fz:.1f}")
 
-    # Pitch angular acceleration ...
-    self.pitch_dd = (CoM * self.wing_area * self.mac +
-                     self.pitch_elev_sens * self.elevator -
-                     self.pitch_drag * self.pitch_d) * q / self.pitch_moi + pitch_inertia
+    self.x_dd = (self.thrust + Fx - W * math.sin(self.pitch)) / self.mass
+    self.y_dd = (Fy + W * math.cos(self.pitch) * math.sin(self.roll)) / self.mass
+    self.z_dd = (Fz - W * math.cos(self.pitch) * math.cos(self.roll)) / self.mass
 
-    # Yaw angular acceleration ... (weathercock stability)
-    self.yaw_dd = (self.yaw_rudd_sens * self.rudder -
-                   self.yaw_adverse * self.roll_d -
-                   self.yaw_drag * self.yaw_d +
-                   yaw_beta) * q / self.yaw_moi + yaw_inertia
+    # Aerodynamic moments, plus rigid-body inertial coupling.
+    self.roll_dd = qSb * Cl / self.roll_moi + roll_inertia
+    self.pitch_dd = qS * self.mac * CoM / self.pitch_moi + pitch_inertia
+    self.yaw_dd = qSb * Cn / self.yaw_moi + yaw_inertia
 
     print(f"Ang Accels  :  R={self.roll_dd:.2f}, P={self.pitch_dd:.2f}, Y={self.yaw_dd:.2f}")
   
