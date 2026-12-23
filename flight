@@ -69,9 +69,6 @@ class Airplane:
   pitch_moi       = 2427.3
   yaw_moi         = 4372.5
   
-  # From http://www.temporal.com.au/c172.pdf, page 8
-  CoD_para        = 0.0223 * wing_area  # Determines amount of parasitic drag
-  
   ############################################################################
   # Aircraft state
   ############################################################################
@@ -232,11 +229,16 @@ class Airplane:
   # Use tables in wing_tables.py to lookup CoL, CoD, CoM
   def lookup_coefficients(self):
     aoa_deg = convert.radtodeg(self.alpha)
-    idx = int(round(aoa_deg)) + 180
-    #print("idx is ", idx)
-    (col, cod, com) = wing_tables.clean_tab[idx]
+    # Linear interpolation avoids one-degree jumps in aerodynamic forces.
+    index = max(0.0, min(360.0, aoa_deg + 180.0))
+    lo = int(index)
+    hi = min(lo + 1, 360)
+    f = index - lo
+    (col, cod, com) = (a + f * (b - a) for a, b in
+                       zip(wing_tables.clean_tab[lo], wing_tables.clean_tab[hi]))
     if self.flap > 0:
-      (dcol, dcod, dcom) = wing_tables.flap30_delta_tab[idx]
+      (dcol, dcod, dcom) = (a + f * (b - a) for a, b in
+                            zip(wing_tables.flap30_delta_tab[lo], wing_tables.flap30_delta_tab[hi]))
       col += dcol * self.flap / 3
       cod += dcod * self.flap / 3
       com += dcom * self.flap / 3
@@ -504,18 +506,14 @@ class Airplane:
     #
   
     # Aerodynamic force magnitudes in wind axes.
-    # Preserve the existing coefficient tables and additional parasitic
-    # drag until the drag-polar recalibration.
+    # The calibrated drag table now represents the entire aircraft.
     L           = CoL * q * self.wing_area
-    D_table     = CoD * q * self.wing_area
-    D_parasitic = self.CoD_para * q
-    D           = max(0.0, D_table + D_parasitic)
+    D           = max(0.0, CoD * q * self.wing_area)
     W           = self.mass * self.g
     Y           = q * self.wing_area * self.CY_beta * self.beta
     Fx, Fy, Fz  = self.resolve_aero_forces(L, D, Y, vel_xz)
 
     print(f"Forces      :  L={L:.1f}, W={W:.1f}, T={self.thrust:.1f}, D={D:.1f}, Y={Y:.1f}")
-    print(f"            :  D_table={D_table:.1f}, D_parasitic={D_parasitic:.1f}")
     print(f"Body aero   :  Fx={Fx:.1f}, Fy={Fy:.1f}, Fz={Fz:.1f}")
 
     # Physical accelerations in aircraft body axes, before the reference
