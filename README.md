@@ -37,11 +37,11 @@ The 'stick' is controlled by:
    F  G  H
       B
 ```
-So `T` is elevator down while `B` is elevator up.  `F` and `H` move the ailerons to bank left and right, and `G` centres the ailerons.
+So `T` is elevator down while `B` is elevator up.  `F` and `H` move the ailerons to bank left and right, and `G` centres the ailerons.  `Ctrl-G` centres the keyboard elevator input without changing trim.
 
 To the right of this cluster, `Y` is flaps up one notch and `N` is flaps down one notch.
 
-To the left, `R` is trim forward and `V` is trim back (trim is not currently implemented however.)
+To the left, `R` trims nose down and `V` trims nose up in 0.25-degree increments. Trim shifts the elevator neutral position by up to 10 degrees in either direction without reducing its full travel. The current setting appears below the stick display.
 
 Finally `C` and `M` are rudder left and right respectively.
 
