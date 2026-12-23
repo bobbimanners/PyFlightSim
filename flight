@@ -268,7 +268,7 @@ class Airplane:
     return ret
   
   # Handle all interactions with the ground
-  def handle_ground(self, D_x):
+  def handle_ground(self):
     # Elevation of terrain assumed to be z_world==0 everywhere.
     if self.z_world < 1e-3:
       if self.ground_mode == self.mode_air:
@@ -342,6 +342,37 @@ class Airplane:
     self.tas = math.hypot(vel_xz, self.y_d)
     self.ias = self.tas * math.sqrt(self.rho / self.rho_0)
     return vel_xz
+
+  # Resolve wind-axis forces into body axes (forward, right, up).
+  # Drag acts against the air-relative velocity, lift is perpendicular to
+  # the velocity in the body x-z plane, and side force completes the
+  # orthogonal wind-axis basis. Y is treated as a wind-axis side force;
+  # this agrees with the existing linear sideslip derivative to first order.
+  def resolve_aero_forces(self, L, D, Y, vel_xz):
+    if self.tas == 0.0:
+      return (0.0, 0.0, 0.0)
+
+    # Recover sin/cos(alpha,beta) directly from the velocity components;
+    # no extra trig calls, and drag stays opposite the velocity even below
+    # the 0.1 m/s threshold used for the angle-of-attack lookup.
+    if vel_xz > 0.0:
+      ca = self.x_d / vel_xz
+      sa = -self.z_d / vel_xz
+    else:
+      # Pure sideways flight: alpha is undefined. Choose zero as a
+      # finite, deterministic reference (the aero model is not valid here).
+      ca, sa = 1.0, 0.0
+    cb = vel_xz / self.tas
+    sb = self.y_d / self.tas
+
+    # Wind-axis unit vectors in body coordinates:
+    # forward = (ca*cb, sb, -sa*cb)
+    # lift    = (sa,    0,   ca)
+    # side    = (-ca*sb, cb, sa*sb)
+    axial = -D * cb - Y * sb
+    return (L * sa + axial * ca,
+            -D * sb + Y * cb,
+            L * ca - axial * sa)
 
   # Attitude matrix: body (forward, right, up) to world (north, east, up).
   # Both frames use the same axis handedness.
@@ -472,26 +503,27 @@ class Airplane:
     # which is non-inertial.  We will correct for this further down ...
     #
   
-    # Linear forces in aircraft frame of reference
-    L           = CoL * q * self.wing_area # Lift
-    D_induced   = CoD * q * self.wing_area # Induced drag
-    D_parasitic = self.CoD_para * q        # Parasitic drag
-    D_x         = D_induced + D_parasitic  # Total drag in x direction
-    W           = self.mass * self.g       # Weight
-    Y           = q * self.wing_area * self.CY_beta * self.beta # Aerodynamic side force
-    if self.x_d < 0: # Drag in opposite direction to velocity (handles weird backwards case)
-      D_x = -D_x
-  
-    print(f"Forces      :  L={L:.1f}, W={W:.1f}, T={self.thrust:.1f}, D=({D_x:.1f}), Y={Y:.1f}")
-    print(f"            :  D_induced={D_induced:.1f}, D_parasitic={D_parasitic:.1f}")
-  
-    # Linear accelerations in aircraft frame of reference
-    # x_dd is along the aircraft's axis, positive towards nose
-    # y_dd is across the wingspan, positive to the starboard wingtip
-    # z_dd is in the direction of the lift vector
-    self.x_dd = (self.thrust - D_x - W * math.sin(self.pitch)) / self.mass
-    self.y_dd = (Y + W * math.cos(self.pitch) * math.sin(self.roll)) / self.mass
-    self.z_dd = (L - W * math.cos(self.pitch) * math.cos(self.roll)) / self.mass
+    # Aerodynamic force magnitudes in wind axes.
+    # Preserve the existing coefficient tables and additional parasitic
+    # drag until the drag-polar recalibration.
+    L           = CoL * q * self.wing_area
+    D_table     = CoD * q * self.wing_area
+    D_parasitic = self.CoD_para * q
+    D           = max(0.0, D_table + D_parasitic)
+    W           = self.mass * self.g
+    Y           = q * self.wing_area * self.CY_beta * self.beta
+    Fx, Fy, Fz  = self.resolve_aero_forces(L, D, Y, vel_xz)
+
+    print(f"Forces      :  L={L:.1f}, W={W:.1f}, T={self.thrust:.1f}, D={D:.1f}, Y={Y:.1f}")
+    print(f"            :  D_table={D_table:.1f}, D_parasitic={D_parasitic:.1f}")
+    print(f"Body aero   :  Fx={Fx:.1f}, Fy={Fy:.1f}, Fz={Fz:.1f}")
+
+    # Physical accelerations in aircraft body axes, before the reference
+    # frame changes in integrate_motion(). Thrust is still axial and
+    # gravity is resolved from the local vertical.
+    self.x_dd = (self.thrust + Fx - W * math.sin(self.pitch)) / self.mass
+    self.y_dd = (Fy + W * math.cos(self.pitch) * math.sin(self.roll)) / self.mass
+    self.z_dd = (Fz - W * math.cos(self.pitch) * math.cos(self.roll)) / self.mass
   
     #
     # Angular acceleration due to control inputs, in aircraft frame of reference
@@ -541,7 +573,7 @@ class Airplane:
 
     print(f"Ang Accels  :  R={self.roll_dd:.2f}, P={self.pitch_dd:.2f}, Y={self.yaw_dd:.2f}")
   
-    if self.handle_ground(D_x) == False:
+    if self.handle_ground() == False:
       print('Bailing out')
       pygame.quit()
       sys.exit()
