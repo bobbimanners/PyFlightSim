@@ -29,6 +29,8 @@ class PistonEngine:
     self.running = False
     self.brake_power = 0.0 # Net engine shaft power (W), signed
     self.shaft_power = 0.0 # Aerodynamic propeller shaft power (W), signed
+    self.prop_torque = 0.0 # Aerodynamic propeller load (Nm), signed
+    self.roll_reaction = 0.0 # Mean reaction on airframe over last step (Nm)
 
   def mixture_power(self, afr):
     # Normalized for the published full-rich takeoff rating.
@@ -73,6 +75,7 @@ class PistonEngine:
     steps = max(1, math.ceil(self.delta_t/0.025))
     dt = self.delta_t/steps
     flow_sum = 0.0
+    reaction_sum = 0.0
     for i in range(steps):
       self.running = can_fire and self.rpm >= self.min_rpm
       friction = self.friction(self.rpm)
@@ -92,7 +95,14 @@ class PistonEngine:
       net_torque = combustion-friction
       self.brake_power = net_torque*convert.rpmtoradpersecond(self.rpm)
       ang_acc = (net_torque-prop_torque)/self.moi
+      old_rpm = self.rpm
       self.rpm = max(0.0, self.rpm + convert.radpersecondtorpm(ang_acc)*dt)
+      # External aerodynamic torque acts on the rotor; the airframe
+      # receives the remainder after the rotor angular momentum changes.
+      # Use actual delta RPM, including the stop constraint. The artificial
+      # starter RPM jump above deliberately does not impart an impulse.
+      reaction_sum -= prop_torque + self.moi*convert.rpmtoradpersecond(
+          self.rpm-old_rpm)/dt
       flow_sum += fuel_kg_h/0.45359237
 
       if self.running:
@@ -102,6 +112,7 @@ class PistonEngine:
       self.egt += (tgt_egt-self.egt)*(-math.expm1(-dt/10.0))
 
     # Return force at the updated speed; shaft power for diagnostics.
-    thrust, _, self.shaft_power = self.prop.update(self.rpm, axial_speed, rho)
+    thrust, self.prop_torque, self.shaft_power = self.prop.update(self.rpm, axial_speed, rho)
+    self.roll_reaction = reaction_sum/steps
     self.fuel_flow = flow_sum/steps
     return (self.rpm, thrust, self.fuel_flow, self.egt)

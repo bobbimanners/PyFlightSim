@@ -53,6 +53,25 @@ The mixture is adjusted using the `[` and `]` keys immediately below.
 
 `S` will fire the starter motor and attempt to start the engine.
 
+## Propeller / Airframe Coupling
+
+The clockwise propeller produces a left rolling reaction, asymmetric
+thrust (P-factor), gyroscopic pitch/yaw moments and a rotating slipstream
+at the tail. The extra tail airflow increases elevator and rudder
+effectiveness, including at low forward speed. Autorudder includes these
+additional forces and moments when finding its rudder setting.
+
+The wake geometry, immersed tail areas and P-factor sensitivity in
+`prop_coupling.py` are adjustable engineering estimates, not measured C172
+data. The model does not yet include wing propwash, fixed rigging offsets,
+reverse-flow or windmilling wake aerodynamics, or differential tire loads.
+
+Run the headless powerplant and coupling regression checks with:
+
+```
+python3 -m unittest -v test_powerplant test_prop_coupling
+```
+
 ## Brakes
 
 `P` toggles the parking brake.  Holding down `SPACE` will engage the wheel brakes.

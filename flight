@@ -19,6 +19,7 @@ import steam
 import convert
 import wing_tables
 import engine
+import prop_coupling
 
 
 # Modelled on Cessna 172
@@ -101,6 +102,8 @@ class Airplane:
   mac             = 1.49                # Mean chord in m
   rho_0           = 1.225               # Density of air in kg/m^3 at sea level
   g               = 9.81                # Acceleration due to gravity m/s^2
+
+  coupling = prop_coupling.PropCoupling()
 
   # Moments of inertia in the three axes
   # Controls acceleration of rotation for each axis
@@ -593,6 +596,26 @@ class Airplane:
     D = CoD * qS
     W = self.mass * self.g
 
+    # Propeller/airframe coupling. Transform the simulator's up-positive
+    # velocity to down-positive for conventional aircraft moment signs.
+    diameter = self.engine.prop.diameter
+    pp, py = self.coupling.p_factor(self.thrust, self.rpm, diameter,
+                                     self.x_d, self.y_d, -self.z_d)
+    gp, gy = self.coupling.gyro_moments(
+        self.engine.moi*convert.rpmtoradpersecond(self.rpm),
+        self.pitch_d, self.yaw_d)
+    wash, wash_dr = self.coupling.tail_wash(
+        self.thrust, self.engine.prop_torque, diameter, self.rho,
+        self.x_d, self.y_d, -self.z_d, self.pitch_d, self.yaw_d, de,
+        self.wing_area, self.mac, self.wingspan,
+        self.CL_de, self.Cm_de, self.CY_dr, self.Cl_dr, self.Cn_dr)
+    roll_extra = self.engine.roll_reaction + wash.roll
+    pitch_extra = pp + gp + wash.pitch
+    yaw_extra = py + gy + wash.yaw
+    print(f"Prop moments: torque={self.engine.roll_reaction:.1f} "
+          f"P-factor(P,Y)=({pp:.1f},{py:.1f}) gyro(P,Y)=({gp:.1f},{gy:.1f}) "
+          f"wash(R,P,Y)=({wash.roll:.1f},{wash.pitch:.1f},{wash.yaw:.1f}) Nm")
+
     # Euler rigid-body equations for principal moments of inertia.
     roll_inertia = (self.pitch_moi - self.yaw_moi) * self.pitch_d * self.yaw_d / self.roll_moi
     pitch_inertia = (self.yaw_moi - self.roll_moi) * self.yaw_d * self.roll_d / self.pitch_moi
@@ -604,13 +627,13 @@ class Airplane:
     if self.autorudder and self.x_d > 1e-3 and self.z_world > 10 and q > 1e-6:
       cb = vel_xz / self.tas
       sb = self.y_d / self.tas
-      y_dd_base = (-D * sb + qS * CY * cb
+      y_dd_base = (-D * sb + qS * CY * cb + wash.fy
                    + W * math.cos(self.pitch) * math.sin(self.roll)) / self.mass
       r_target = (y_dd_base - self.roll_d * self.z_d
                   + self.y_d / self.autorudder_slip_tau) / self.x_d
-      rdot_base = qSb * Cn / self.yaw_moi + yaw_inertia
-      rdot_dr = qSb * self.Cn_dr / self.yaw_moi
-      rtarget_dr = qS * self.CY_dr * cb / (self.mass * self.x_d)
+      rdot_base = (qSb * Cn + yaw_extra) / self.yaw_moi + yaw_inertia
+      rdot_dr = (qSb * self.Cn_dr + wash_dr.yaw) / self.yaw_moi
+      rtarget_dr = (qS * self.CY_dr * cb + wash_dr.fy) / (self.mass * self.x_d)
       tau = self.autorudder_yaw_tau
       denom = tau * rdot_dr - rtarget_dr
       if abs(denom) > 1e-9:
@@ -627,6 +650,8 @@ class Airplane:
     # Aerodynamic forces in wind axes, transformed to body axes.
     Y = qS * CY
     Fx, Fy, Fz = self.resolve_aero_forces(L, D, Y, vel_xz)
+    Fy += wash.fy + wash_dr.fy * dr
+    Fz += wash.fz
     print(f"Forces      :  L={L:.1f}, W={W:.1f}, T={self.thrust:.1f}, D={D:.1f}, Y={Y:.1f}")
     print(f"Body aero   :  Fx={Fx:.1f}, Fy={Fy:.1f}, Fz={Fz:.1f}")
 
@@ -635,9 +660,9 @@ class Airplane:
     self.z_dd = (Fz - W * math.cos(self.pitch) * math.cos(self.roll)) / self.mass
 
     # Aerodynamic moments, plus rigid-body inertial coupling.
-    self.roll_dd = qSb * Cl / self.roll_moi + roll_inertia
-    self.pitch_dd = qS * self.mac * CoM / self.pitch_moi + pitch_inertia
-    self.yaw_dd = qSb * Cn / self.yaw_moi + yaw_inertia
+    self.roll_dd = (qSb * Cl + roll_extra + wash_dr.roll * dr) / self.roll_moi + roll_inertia
+    self.pitch_dd = (qS * self.mac * CoM + pitch_extra) / self.pitch_moi + pitch_inertia
+    self.yaw_dd = (qSb * Cn + yaw_extra + wash_dr.yaw * dr) / self.yaw_moi + yaw_inertia
 
     print(f"Ang Accels  :  R={self.roll_dd:.2f}, P={self.pitch_dd:.2f}, Y={self.yaw_dd:.2f}")
   
