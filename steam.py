@@ -519,7 +519,7 @@ class Steam:
     
 
   # Draw Steam Panel.  Main entry point.
-  def draw(self, roll, pitch, hdg, yaw_d, x_d, z_world, z_d_world,
+  def draw(self, roll, pitch, hdg, yaw_d, ias, z_world, z_d_world,
            aileron, elevator, rudder, throttle, mixture, flap, autorudder, y_dd, alpha,
            rpm, fuel_flow, egt, fuel_left, fuel_right):
     (w, h) = self.size
@@ -529,7 +529,7 @@ class Steam:
     self.hdg       = hdg
     self.turnrate  = yaw_d
     self.sideslip  = y_dd
-    self.airspeed  = convert.speedtoknots(x_d)
+    self.airspeed  = convert.speedtoknots(ias)
     self.roc       = convert.speedtofeetpermin(z_d_world)
     self.altitude  = convert.metrestofeet(z_world)
     self.rpm       = rpm

@@ -33,7 +33,7 @@ class PistonEngine:
   def __init__(self, delta_t):
     self.delta_t = delta_t
 
-  # Params: tas      - true airspeed m/s
+  # Params: axial_speed - air-relative velocity along propeller shaft, m/s
   #         throttle - throttle setting (0 to 1)
   #         mixture  - mixture setting (0 to 1)
   #         starter  - True if starter is activated
@@ -41,7 +41,7 @@ class PistonEngine:
   #         altitude - altitude in m
   #         fuellev  - amount of fuel remaining
   # Returns (rpm, thrust, fuel_flow, egt)
-  def update(self, tas, throttle, mixture, starter, rho, altitude, fuellev):
+  def update(self, axial_speed, throttle, mixture, starter, rho, altitude, fuellev):
  
     if starter == True:
       print("Attempting to start ...")
@@ -76,7 +76,7 @@ class PistonEngine:
     max_torque = max_power / convert.rpmtoradpersecond(self.max_rpm)
     engine_torque = max_torque * throttle if self.running == True else 0.0
 
-    (prop_thrust, prop_torque, shaft_power) = self.prop.update(self.rpm, tas, rho)
+    (prop_thrust, prop_torque, shaft_power) = self.prop.update(self.rpm, axial_speed, rho)
 
     # Friction within the engine
     # Set up empirically to get reasonable behaviour for spin-down when the power

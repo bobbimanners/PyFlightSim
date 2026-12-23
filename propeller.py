@@ -51,15 +51,15 @@ class FixedPitchProp:
     return(coeff_thrust, coeff_torque)
 
   # Return propeller thrust and torque.
-  # Params: rpm is propeller RPM, tas is true airspeed in m/s, rho is air density
+  # Params: rpm is propeller RPM, axial_speed is air-relative velocity along the propeller shaft in m/s, rho is air density
   # Returns (thrust, torque, shaft_power)
-  def update(self, rpm, tas, rho):
+  def update(self, rpm, axial_speed, rho):
 
     # Actuator Disk Theory Equations from here:
     # https://web.mit.edu/16.unified/www/FALL/thermodynamics/notes/node86.html
     rot_rev_per_sec = rpm / 60.0
     if rot_rev_per_sec > 1e-3:
-      advance_ratio = tas / (self.diameter * rot_rev_per_sec)
+      advance_ratio = axial_speed / (self.diameter * rot_rev_per_sec)
     else:
       advance_ratio = 1.0
     (thrust_coeff, torque_coeff) = self.calc_coefficients(advance_ratio)

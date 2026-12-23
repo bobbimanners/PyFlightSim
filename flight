@@ -81,7 +81,8 @@ class Airplane:
   mass            = 0.0                 # Current mass, in kg
   t               = 0.0                 # Simulation time, in seconds
   rho             = 0.0                 # Local air density, in kg/m^3
-  tas             = 0.0                 # True air speed, in m/s
+  tas             = 0.0                 # True airspeed magnitude, in m/s
+  ias             = 0.0                 # Indicated airspeed (approximated by EAS), in m/s
   alpha           = 0.0                 # Angle of attack, in radians
   beta            = 0.0                 # Sideslip angle, in radians
   thrust          = 0.0                 # Thrust, in Newtons
@@ -336,22 +337,25 @@ class Airplane:
   
     return True
   
+  # Air data derived from the physical body-axis velocities (still air).
+  # IAS is approximated by EAS: no instrument or compressibility correction.
+  def update_airspeeds(self):
+    self.rho = self.rho_0 * math.exp(-self.z_world / 10400)
+    vel_xz = math.hypot(self.x_d, self.z_d)
+    self.tas = math.hypot(vel_xz, self.y_d)
+    self.ias = self.tas * math.sqrt(self.rho / self.rho_0)
+    return vel_xz
+
   # Update simulation one time step
   def update(self):
  
     fuel_mass = (self.fuel_left + self.fuel_right) * self.fuel_density
     self.mass = self.empty_mass + self.pax_mass + fuel_mass
  
-     # Variation of air density with altitude
-    # en.wikipedia.org/wiki/Density_of_air
-    self.rho = self.rho_0 * math.exp(-self.z_world / 10400)
-    self.tas = math.sqrt(self.rho_0 / self.rho) * self.x_d
-  
     # Velocities already lie in body axes (x forward, y right, z up).
     # In still air they are also the air-relative velocity components.
-    vel_xz = math.hypot(self.x_d, self.z_d)
-    vel = math.hypot(vel_xz, self.y_d)
-    if vel < 0.1:
+    vel_xz = self.update_airspeeds()
+    if self.tas < 0.1:
       self.alpha = 0.0
       self.beta = 0.0
     else:
@@ -359,7 +363,7 @@ class Airplane:
       self.beta = math.atan2(self.y_d, vel_xz)
     print(f"\nt (sec)     :  {self.t:f}")
     print(f"Orientation :  {convert.radtodeg(self.roll):.1f}, {convert.radtodeg(self.pitch):.1f}, {convert.radtodeg(self.hdg):.1f}")
-    print(f"IAS (kts)   :  {convert.speedtoknots(self.x_d):.1f}")
+    print(f"IAS (kts)   :  {convert.speedtoknots(self.ias):.1f}")
     print(f"TAS (kts)   :  {convert.speedtoknots(self.tas):.1f}")
     print(f"Alt (ft)    :  {convert.metrestofeet(self.z_world):.0f}")
     print(f"RoC (fpm)   :  {convert.speedtofeetpermin(self.z_d_world):.0f}")
@@ -371,7 +375,7 @@ class Airplane:
     (CoL, CoD, CoM) = self.lookup_coefficients()
     print(f"CoL, CoD, CoM    :  {CoL:.3f}, {CoD:.3f}, {CoM:.3f}")
   
-    q = 0.5 * self.rho * vel * vel  # Dynamic pressure, using all three velocity components
+    q = 0.5 * self.rho * self.tas * self.tas  # Dynamic pressure
   
     #
     # Note: We are computing forces and accelerations in the aircraft frame of reference,
@@ -488,20 +492,21 @@ class Airplane:
       self.x_d = 10.0 # Enough speed for some elevator effectiveness so we don´t deep stall
   
     # Integrate linear rates to displacements in world coordinates
-    # Compute x, y, z in world coordinates
+    # Compute world position from the newly integrated physical velocities;
+    # IAS/TAS conversions must not affect displacement.
     # Math from en.wikipedia.org/wiki/Rotation_matrix
     mpitch = -self.pitch
-    self.n_world = self.n_world + self.delta_t * (self.tas * (math.cos(self.hdg) * math.cos(mpitch)) +
+    self.n_world = self.n_world + self.delta_t * (self.x_d * (math.cos(self.hdg) * math.cos(mpitch)) +
                                    self.y_d * (math.cos(self.hdg) * math.sin(mpitch) * math.sin(self.roll) -
                                           math.sin(self.hdg) * math.cos(self.roll)) +
                                    self.z_d * (math.cos(self.hdg) * math.sin(mpitch) * math.cos(self.roll) +
                                           math.sin(self.hdg) * math.sin(self.roll)))
-    self.e_world = self.e_world + self.delta_t * (self.tas * (math.sin(self.hdg) * math.cos(mpitch)) +
+    self.e_world = self.e_world + self.delta_t * (self.x_d * (math.sin(self.hdg) * math.cos(mpitch)) +
                                    self.y_d * (math.sin(self.hdg) * math.sin(mpitch) * math.sin(self.roll) +
                                           math.cos(self.hdg) * math.cos(self.roll)) +
                                    self.z_d * (math.sin(self.hdg) * math.sin(mpitch) * math.cos(self.roll) -
                                           math.cos(self.hdg) * math.sin(self.roll)))
-    self.z_d_world = (self.tas * (-math.sin(mpitch)) -
+    self.z_d_world = (self.x_d * (-math.sin(mpitch)) -
                  self.y_d * (math.cos(mpitch) * math.sin(self.roll)) +
                  self.z_d * (math.cos(mpitch) * math.cos(self.roll)))
     self.z_world = self.z_world + self.delta_t * self.z_d_world
@@ -660,7 +665,7 @@ class Airplane:
       t1 = pygame.time.get_ticks() 
 
       if self.slew_mode == False:
-        (self.rpm, self.thrust, self.fuel_flow, self.egt) = self.engine.update(self.tas, self.throttle, self.mixture, self.starter, self.rho, self.z_world, self.fuel_left + self.fuel_right)
+        (self.rpm, self.thrust, self.fuel_flow, self.egt) = self.engine.update(self.x_d, self.throttle, self.mixture, self.starter, self.rho, self.z_world, self.fuel_left + self.fuel_right)
         self.starter = False
 
         ff = convert.lbstokgs(self.fuel_flow) / (60 * 60) # kg/s
@@ -673,8 +678,10 @@ class Airplane:
       else:
         t2 = t1
 
+      # Refresh air data after the last physics substep (also in slew mode).
+      self.update_airspeeds()
       t3 = pygame.time.get_ticks() 
-      steam.draw(self.roll, self.pitch, self.hdg, self.yaw_d, self.x_d, self.z_world, self.z_d_world,
+      steam.draw(self.roll, self.pitch, self.hdg, self.yaw_d, self.ias, self.z_world, self.z_d_world,
                  self.aileron, self.elevator, self.rudder, self.throttle, self.mixture, self.flap, self.autorudder,
                  self.y_dd, self.alpha, self.rpm, self.fuel_flow, self.egt, self.fuel_left, self.fuel_right)
 
