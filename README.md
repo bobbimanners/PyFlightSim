@@ -37,11 +37,11 @@ The 'stick' is controlled by:
    F  G  H
       B
 ```
-So `T` is elevator down while `B` is elevator up.  `F` and `H` move the ailerons to bank left and right, and `G` centres the ailerons.
+So `T` is elevator down while `B` is elevator up.  `F` and `H` move the ailerons to bank left and right, and `G` centres the ailerons.  `Ctrl-G` centres the keyboard elevator input without changing trim.
 
 To the right of this cluster, `Y` is flaps up one notch and `N` is flaps down one notch.
 
-To the left, `R` is trim forward and `V` is trim back (trim is not currently implemented however.)
+To the left, `R` trims nose down and `V` trims nose up in 0.25-degree increments. Trim shifts the elevator neutral position by up to 10 degrees in either direction without reducing its full travel. The current setting appears below the stick display.
 
 Finally `C` and `M` are rudder left and right respectively.
 
@@ -53,9 +53,68 @@ The mixture is adjusted using the `[` and `]` keys immediately below.
 
 `S` will fire the starter motor and attempt to start the engine.
 
+## Propeller / Airframe Coupling
+
+The clockwise propeller produces a left rolling reaction, asymmetric
+thrust (P-factor), gyroscopic pitch/yaw moments and a rotating slipstream
+at the tail. The extra tail airflow increases elevator and rudder
+effectiveness, including at low forward speed. Autorudder includes these
+additional forces and moments when finding its rudder setting.
+
+The wake geometry, immersed tail areas and P-factor sensitivity in
+`prop_coupling.py` are adjustable engineering estimates, not measured C172
+data. The model does not yet include wing propwash, fixed rigging offsets,
+reverse-flow or windmilling wake aerodynamics, or differential tire loads.
+
+Run the headless powerplant and coupling regression checks with:
+
+```
+python3 -m unittest -v test_powerplant test_prop_coupling
+```
+
 ## Brakes
 
-`P` toggles the parking brake.  Holding down `SPACE` will engage the wheel brakes.
+`P` toggles the parking brake.  Holding down `SPACE` will engage both main-wheel brakes. Hold `,` for the left brake or `.` for the right brake (differential braking).
+
+## Landing gear and ground handling
+
+Three separate spring/damper contacts act on the rigid body, with
+steerable nose wheel, rolling resistance, load-dependent tyre friction
+and independently braked main wheels. The contact forces act at the
+runway and create pitch, roll and yaw moments; there are no artificial
+velocity constraints or forced ground attitude. Gear compression and
+load limits, plus approximate propeller, wingtip, tail and belly
+clearance points, determine crashes.
+
+`z_world` now means the CG height above the runway datum, including when
+parked; the camera has an approximate eye-height offset above the CG.
+`landing_gear.py` contains the estimated suspension/tyre constants.
+Wheelbase and track come from the bundled C172 reference. The runway is
+still flat, with no wheel rotational state or anti-skid.
+
+Headless regression tests (including scripted takeoff and touchdown):
+
+```
+python3 -m unittest -v
+```
+
+## Ground effect
+
+Wing height above the runway (including pitch and bank) continuously
+modifies the static lift/drag coefficients. The induced-drag factor
+follows an empirical fit to the FAA handbook's constant-lift ground
+effect figures. Only the induced component of the existing drag polar
+is corrected; profile drag is unchanged. A finite-wing lift-slope
+correction increases lift at a given angle of attack, reduced downwash
+changes the tail lift and pitching moment, and unequal left/right
+wing height contributes roll and yaw moments.
+
+The wing height and tail downwash sensitivity are estimates; the effect
+fades out at large angles of attack, sideslip or bank. It does not
+modify propeller aerodynamics or simulate unsteady wake/ground interaction.
+Set `Airplane.ground_effect_enabled = False` in `flight` for an A/B
+comparison. The console prints the wing height, induced-drag factor
+and coefficient increments.
 
 ## Other
 

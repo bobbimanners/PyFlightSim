@@ -19,6 +19,9 @@ import steam
 import convert
 import wing_tables
 import engine
+import prop_coupling
+import landing_gear
+import ground_effect
 
 
 # Modelled on Cessna 172
@@ -51,9 +54,61 @@ class Airplane:
   fuel_density    = 0.72                # kg/litre (Avgas)
   pax_mass        = 100                 # Passengers, in kg
   wing_area       = 16.17               # Cessna 172 wing area m^2
+  wingspan        = 11.0                # Cessna 172 wingspan in metres
+
+  # Cessna 172 stability/control derivatives, Table 2:
+  # https://doi.org/10.1371/journal.pone.0165017
+  # Angle/control derivatives are per radian; rate derivatives multiply
+  # nondimensional body rates p*b/(2V), q*c/(2V), r*b/(2V).
+  # Keep the nonlinear static CL, CD and Cm from wing_tables.py.
+  CL_q            =  3.9
+  CL_de           =  0.43
+  CD_de           =  0.06
+  Cm_q            = -12.4
+  Cm_de           = -1.28
+
+  CY_beta         = -0.310
+  CY_p            = -0.037
+  CY_r            =  0.210
+  CY_da           =  0.0
+  CY_dr           =  0.187
+
+  Cl_beta         = -0.089
+  Cl_p            = -0.470
+  Cl_r            =  0.096
+  Cl_da           = -0.178
+  Cl_dr           =  0.0147
+
+  Cn_beta         =  0.065
+  Cn_p            = -0.030
+  Cn_r            = -0.099
+  # Table 2 gives -0.053, which with its Cl_da sign produces proverse yaw.
+  # Use JSBSim c172p Cnda=-0.0053 with the opposite aileron convention
+  # (JSBSim ClDa is positive); hence +0.0053 here, giving adverse yaw.
+  # https://github.com/JSBSim-Team/jsbsim/blob/master/aircraft/c172p/c172p.xml
+  Cn_da           =  0.0053
+  Cn_dr           = -0.0657
+
+  # Surface limits from References/Cessna172-FlightSimulationData.pdf p.7.
+  # Aileron is an effective differential deflection (20 up / 15 down).
+  aileron_max     = math.radians(17.5)
+  elevator_up     = math.radians(28.0)
+  elevator_down   = math.radians(23.0)
+  rudder_max      = math.radians(17.7)
+
+  # Elevator trim is an effective neutral elevator angle, not the trim-tab
+  # deflection itself. Positive is nose-up. The range is an approximation
+  # until hinge moments and trim-tab aerodynamics are modelled.
+  trim_max        = math.radians(10.0)
+  trim_step       = math.radians(0.25)
   mac             = 1.49                # Mean chord in m
   rho_0           = 1.225               # Density of air in kg/m^3 at sea level
   g               = 9.81                # Acceleration due to gravity m/s^2
+
+  coupling = prop_coupling.PropCoupling()
+  gear = landing_gear.LandingGear()
+  ground_effect = ground_effect.GroundEffectModel()
+  ground_effect_enabled = True  # disable for out-of-ground-effect comparisons
 
   # Moments of inertia in the three axes
   # Controls acceleration of rotation for each axis
@@ -61,9 +116,6 @@ class Airplane:
   roll_moi        = 2424.2
   pitch_moi       = 2427.3
   yaw_moi         = 4372.5
-  
-  # From http://www.temporal.com.au/c172.pdf, page 8
-  CoD_para        = 0.0223 * wing_area  # Determines amount of parasitic drag
   
   ############################################################################
   # Aircraft state
@@ -74,14 +126,17 @@ class Airplane:
   mass            = 0.0                 # Current mass, in kg
   t               = 0.0                 # Simulation time, in seconds
   rho             = 0.0                 # Local air density, in kg/m^3
-  tas             = 0.0                 # True air speed, in m/s
+  tas             = 0.0                 # True airspeed magnitude, in m/s
+  ias             = 0.0                 # Indicated airspeed (approximated by EAS), in m/s
   alpha           = 0.0                 # Angle of attack, in radians
+  beta            = 0.0                 # Sideslip angle, in radians
   thrust          = 0.0                 # Thrust, in Newtons
   
   # Wheels on the ground?
   mode_air     = 0 # All wheels airborne
-  mode_fullgnd = 1 # All wheels on ground
-  mode_maingnd = 2 # Main wheels on ground, nose gear airborne
+  mode_fullgnd = 1 # Nose and at least one main wheel on ground
+  mode_maingnd = 2 # Main wheel(s) on ground, nose gear airborne
+  mode_nosegnd = 3 # Nose wheel only
   ground_mode = mode_fullgnd
 
   ############################################################################
@@ -94,9 +149,11 @@ class Airplane:
   flap       = 0.0   # Flap setting (0, 1, 2, 3)
   throttle   = 0.0   # Thottle lever position (0 -> +1)
   mixture    = 1.0   # Mixture lever position (0 -> +1)
-  trimalpha  = 0.0   # Trim angle-of-attack  TODO: UNUSED
+  elevator_trim = 0.0 # Effective neutral elevator deflection, nose-up positive (rad)
   pbrake     = True  # Parking brake
-  brake      = False # Wheel brakes
+  brake      = False # Both main-wheel brakes
+  brake_left = False # Independent left main-wheel brake
+  brake_right = False # Independent right main-wheel brake
   starter    = False # Engine starter
   autorudder = True  # If True then automatically set rudder for balanced turn
 
@@ -117,7 +174,7 @@ class Airplane:
   # Linear positions in world frame of reference
   n_world    = 3000.0 # North
   e_world    = 0.0   # East
-  z_world    = 0.0   # Altitude in metres
+  z_world    = landing_gear.LandingGear.rest_cg_height # CG height above datum (m)
   z_d_world  = 0.0   # Rate of climb in metres / s
  
   # Linear velocities in aircraft frame of reference
@@ -156,23 +213,10 @@ class Airplane:
   # These are tuned by hand to obtain the desired flight characteristics
   ############################################################################
 
-  # Control sensitivities
-  pitch_elev_sens = 15.0  # Elevator effect on pitch
-  roll_ail_sens   = 6.00  # Aileron effect on roll
-  roll_rudd_sens  = 3.00  # Rudder effect on roll
-  yaw_rudd_sens   = 8.00  # Rudder effect on yaw
-  yaw_adverse     = 20.0  # Adverse yaw - yaw sensitivity to roll-rate
-  yaw_sideslip    = 1e-3  # Weathervane effect - yaw sensitivity to sideslip
-  steer_sens      = 0.05  # Nosewheel steering sensitivity (on ground)
-  
-  # Resistance to rotation in the three axes
-  # Controls rate of rotation for each axis
-  roll_drag       = 20.0
-  pitch_drag      = 20.0
-  yaw_drag        = 20.0
-  
-  # Directional stability - tendency to return to wings-level
-  roll_stab       = 5.0 # Due to dihedral
+  # Autorudder control time constants (seconds). Separate sideslip
+  # correction and yaw-rate response to avoid one-timestep bang-bang control.
+  autorudder_slip_tau = 1.0
+  autorudder_yaw_tau  = 0.25
 
   ############################################################################
 
@@ -192,8 +236,10 @@ class Airplane:
 
     self.fuel_left  = self.init_tank_fill * self.fuel_capacity / 2 # Litres
     self.fuel_right = self.init_tank_fill * self.fuel_capacity / 2 # Litres
+    self.mass = self.empty_mass + self.pax_mass + (self.fuel_left + self.fuel_right)*self.fuel_density
+    self.z_world = self.gear.initial_height(self.mass)
     self.rho = self.rho_0
-    self.engine = engine.PistonEngine(self.frame_int)
+    self.engine = engine.PistonEngine(self.delta_t)
     self.run()
 
   # Calculate CoL and CoD values
@@ -224,216 +270,367 @@ class Airplane:
   # Use tables in wing_tables.py to lookup CoL, CoD, CoM
   def lookup_coefficients(self):
     aoa_deg = convert.radtodeg(self.alpha)
-    idx = int(round(aoa_deg)) + 180
-    #print("idx is ", idx)
-    (col, cod, com) = wing_tables.clean_tab[idx]
+    # Linear interpolation avoids one-degree jumps in aerodynamic forces.
+    index = max(0.0, min(360.0, aoa_deg + 180.0))
+    lo = int(index)
+    hi = min(lo + 1, 360)
+    f = index - lo
+    (col, cod, com) = (a + f * (b - a) for a, b in
+                       zip(wing_tables.clean_tab[lo], wing_tables.clean_tab[hi]))
     if self.flap > 0:
-      (dcol, dcod, dcom) = wing_tables.flap30_delta_tab[idx]
+      (dcol, dcod, dcom) = (a + f * (b - a) for a, b in
+                            zip(wing_tables.flap30_delta_tab[lo], wing_tables.flap30_delta_tab[hi]))
       col += dcol * self.flap / 3
       cod += dcod * self.flap / 3
       com += dcom * self.flap / 3
     return (col, cod, com)
   
-  # Determine if encounter with the ground is a crash or a landing
-  def is_okay_landing(self):
-    pitch_min = (-5 / 180) * math.pi  # Any less and we bust the prop/nosegear
-    pitch_max = (35 / 180) * math.pi  # Any more and it's a tail-strike
-    roll_lim  = (20 / 180) * math.pi  # Any more and wingtip hits the ground
-    slip_lim  = 5                     # Sideslip limit in m/s^2
-    vrate_lim = 5                     # Max vert speed (~1000fpm)
-    ret = True
-    if self.pitch < pitch_min:
-      print("Prop or nose-gear got damaged")
-      ret = False
-    elif self.pitch > pitch_max:
-      print("Tail-strike")
-      ret = False
-    if math.fabs(self.roll) > roll_lim:
-      print("Too much roll")
-      ret = False
-    if math.fabs(self.y_d) > slip_lim:
-      print("Too much sideslip")
-      ret = False
-    if self.z_d_world < -vrate_lim:
-      print("Vertical speed too high")
-      ret = False
-    return ret
-  
-  # Handle all interactions with the ground
-  def handle_ground(self, D_x):
-    # Elevation of terrain assumed to be z_world==0 everywhere.
-    if self.z_world < 1e-3:
-      if self.ground_mode == self.mode_air:
-        # Were in the air, now on the ground
-        if self.is_okay_landing():
-          print('Landing!')
-          # TODO Additional landing logic, bounce etc.
-        else:
-          print('C R A S H')
-          return False
-  
-      # We are on the ground
-      # Simple model assumes either all wheels on ground, or both main gear only
-      print("On ground")
-      if self.pitch <= (4 / 180) * math.pi:
-        self.ground_mode = self.mode_fullgnd
-        print("All wheels on ground")
-        # All wheels on the ground
-        # Moment to pitch to horizontal due to nose and main gear
-        self.pitch_dd -= (0.5 * self.pitch + 1.0 * self.pitch_d)
-        # Moment due to nose wheel is on the ground. This prevents pitch < 0.
-        if self.pitch < 0:
-          self.pitch_dd -= 4.0 * self.pitch
-        max_brake_force = 4000 # Max brake force in N
-        # Nose wheel steering
-        self.yaw_d = self.rudder * self.steer_sens * self.x_d
+  # Add individual wheel contact forces and moments to the same equations
+  # used in flight. No velocity projection or forced pitch/yaw/roll rates.
+  def handle_ground(self):
+    loads = self.gear.evaluate(
+        self.z_world, self.body_to_world_matrix(),
+        (self.x_d, self.y_d, self.z_d),
+        (self.roll_d, self.pitch_d, self.yaw_d),
+        self.mass, (self.roll_moi, self.pitch_moi, self.yaw_moi),
+        (self.x_dd, self.y_dd, self.z_dd),
+        (self.roll_dd, self.pitch_dd, self.yaw_dd), self.delta_t,
+        self.rudder, (self.brake or self.pbrake or self.brake_left,
+                      self.brake or self.pbrake or self.brake_right))
+    self.gear_loads = loads
+    if loads.crash:
+      print("C R A S H: " + loads.crash)
+      return False
 
-      elif self.pitch <= (45 / 180) * math.pi:
-        self.ground_mode = self.mode_maingnd
-        print("Main wheels on ground")
-        # Main wheels on the ground, but nosewheel airborne.
-        # No nose wheel steering. Can pitch up and down.
-        # Moment due to main gear (so nose eventually drops as airspeed is bled off)
-        self.pitch_dd -= (0.5 * self.pitch + 1.0 * self.pitch_d)
-        max_brake_force = 2500 # Max brake force in N (less effective with just main gear)
-        # TODO: Maybe implement pitch down moment if braking in this state
-      else:
-        print("Tailstrike!")
-        return False
-  
-      if self.pbrake == True:
-        print("** PBRAKE **")
-      if self.brake == True:
-        print("** BRAKE **")
-      brake_force = 0
-      if (self.pbrake == True or self.brake == True):
-        if self.x_d > 1e-3:
-          brake_force = max_brake_force
-        elif self.x_d < -1e-3:
-          brake_force = -max_brake_force
-  
-      self.x_dd = (self.thrust - D_x - brake_force) / self.mass  # Weight is on wheels now
-      self.y_dd = -self.y_d / self.delta_t                       # No sideslip with weight on wheels
-  
-      # If descending, make vertical speed zero
-      if self.z_dd < 0:
-        self.z_dd = -self.z_d / self.delta_t
-      
-      # Roll to horizontal due to oleos uncompressing on left and right main gear
-      self.roll_dd -= (5.0 * self.roll + 2.5 * self.roll_d)
-  
+    contacts = {c.wheel.name for c in loads.contacts if c.normal > 0}
+    old_mode = self.ground_mode
+    if not contacts:
+      self.ground_mode = self.mode_air
+    elif "nose" not in contacts:
+      self.ground_mode = self.mode_maingnd
+    elif len(contacts) == 1:
+      self.ground_mode = self.mode_nosegnd
     else:
-      if self.ground_mode != self.mode_air:
-        self.ground_mode = self.mode_air
-        print("Takeoff!")
-  
+      self.ground_mode = self.mode_fullgnd
+    if old_mode == self.mode_air and contacts:
+      print("Touchdown!")
+    elif old_mode != self.mode_air and not contacts:
+      print("Wheels unloaded")
+
+    self.x_dd += loads.force[0]/self.mass
+    self.y_dd += loads.force[1]/self.mass
+    self.z_dd += loads.force[2]/self.mass
+    self.roll_dd += loads.moments[0]/self.roll_moi
+    self.pitch_dd += loads.moments[1]/self.pitch_moi
+    self.yaw_dd += loads.moments[2]/self.yaw_moi
+    if contacts:
+      print("Wheel loads (N): " + ", ".join(
+          f"{c.wheel.name}={c.normal:.0f}" for c in loads.contacts))
     return True
-  
+
+  # Air data derived from the physical body-axis velocities (still air).
+  # IAS is approximated by EAS: no instrument or compressibility correction.
+  def update_airspeeds(self):
+    self.rho = self.rho_0 * math.exp(-self.z_world / 10400)
+    vel_xz = math.hypot(self.x_d, self.z_d)
+    self.tas = math.hypot(vel_xz, self.y_d)
+    self.ias = self.tas * math.sqrt(self.rho / self.rho_0)
+    return vel_xz
+
+  def adjust_trim(self, delta):
+    self.elevator_trim = max(-self.trim_max, min(self.trim_max,
+                            self.elevator_trim + delta))
+
+  # Convert normalized pilot controls into physical deflections.
+  # Positive pilot commands mean right roll, nose up, nose right.
+  # The source derivatives use the opposite deflection sign in each case.
+  def control_deflections(self):
+    a = max(-1.0, min(1.0, self.aileron))
+    e = max(-1.0, min(1.0, self.elevator))
+    r = max(-1.0, min(1.0, self.rudder))
+    # Move the elevator's neutral point without sacrificing either
+    # physical travel limit. Interpolate from the trimmed centre towards
+    # the appropriate stop as the pilot moves the stick.
+    trim = max(-self.trim_max, min(self.trim_max, self.elevator_trim))
+    elevator_angle = trim + e * (self.elevator_up - trim if e >= 0.0
+                                 else self.elevator_down + trim)
+    return (-a * self.aileron_max, -elevator_angle, -r * self.rudder_max)
+
+  def nondimensional_rates(self):
+    # Regularize smoothly in the very-low-speed region where the linear
+    # aerodynamic derivatives are not valid. Dynamic pressure still tends
+    # to zero, so there are no artificial aerodynamic moments at rest.
+    inv_2V = 0.5 / max(self.tas, 1.0)
+    return (self.roll_d * self.wingspan * inv_2V,
+            self.pitch_d * self.mac * inv_2V,
+            self.yaw_d * self.wingspan * inv_2V)
+
+  # Resolve wind-axis forces into body axes (forward, right, up).
+  # Drag acts against the air-relative velocity, lift is perpendicular to
+  # the velocity in the body x-z plane, and side force completes the
+  # orthogonal wind-axis basis. Y is treated as a wind-axis side force;
+  # this agrees with the existing linear sideslip derivative to first order.
+  def resolve_aero_forces(self, L, D, Y, vel_xz):
+    if self.tas == 0.0:
+      return (0.0, 0.0, 0.0)
+
+    # Recover sin/cos(alpha,beta) directly from the velocity components;
+    # no extra trig calls, and drag stays opposite the velocity even below
+    # the 0.1 m/s threshold used for the angle-of-attack lookup.
+    if vel_xz > 0.0:
+      ca = self.x_d / vel_xz
+      sa = -self.z_d / vel_xz
+    else:
+      # Pure sideways flight: alpha is undefined. Choose zero as a
+      # finite, deterministic reference (the aero model is not valid here).
+      ca, sa = 1.0, 0.0
+    cb = vel_xz / self.tas
+    sb = self.y_d / self.tas
+
+    # Wind-axis unit vectors in body coordinates:
+    # forward = (ca*cb, sb, -sa*cb)
+    # lift    = (sa,    0,   ca)
+    # side    = (-ca*sb, cb, sa*sb)
+    axial = -D * cb - Y * sb
+    return (L * sa + axial * ca,
+            -D * sb + Y * cb,
+            L * ca - axial * sa)
+
+  # Attitude matrix: body (forward, right, up) to world (north, east, up).
+  # Both frames use the same axis handedness.
+  def body_to_world_matrix(self):
+    sr, cr = math.sin(self.roll), math.cos(self.roll)
+    sp, cp = math.sin(self.pitch), math.cos(self.pitch)
+    sh, ch = math.sin(self.hdg), math.cos(self.hdg)
+    return ((cp * ch, sr * sp * ch - cr * sh, -cr * sp * ch - sr * sh),
+            (cp * sh, sr * sp * sh + cr * ch, -cr * sp * sh + sr * ch),
+            (sp,      -sr * cp,                 cr * cp))
+
+  @staticmethod
+  def mat_vec(m, v):
+    return tuple(sum(a * b for a, b in zip(row, v)) for row in m)
+
+  @staticmethod
+  def transpose_vec(m, v):
+    return tuple(sum(m[j][i] * v[j] for j in range(3)) for i in range(3))
+
+  @staticmethod
+  def mat_mul(a, b):
+    return tuple(tuple(sum(a[i][k] * b[k][j] for k in range(3))
+                       for j in range(3)) for i in range(3))
+
+  # Finite rotation from the new body frame into the old body frame.
+  # For the z-up body axes and our positive roll/pitch/yaw conventions,
+  # the components of the right-handed rotation generator are (-p,-q,r).
+  # Rodrigues' formula keeps the matrix orthogonal, even for large angles.
+  @staticmethod
+  def body_rotation(p, q, r, dt):
+    x, y, z = -p * dt, -q * dt, r * dt
+    angle = math.sqrt(x*x + y*y + z*z)
+    if angle < 1e-8:
+      a, b = 1.0, 0.5
+    else:
+      a = math.sin(angle) / angle
+      # Stable form of (1-cos(angle))/angle**2.
+      b = 2.0 * (math.sin(angle / 2.0) / angle)**2
+    return ((1 - b*(y*y+z*z), b*x*y - a*z,     b*x*z + a*y),
+            (b*x*y + a*z,     1 - b*(x*x+z*z), b*y*z - a*x),
+            (b*x*z - a*y,     b*y*z + a*x,     1 - b*(x*x+y*y)))
+
+  # Extract the Euler angles used by the renderer and instruments.
+  # At vertical pitch, heading and bank are not individually unique.
+  def set_attitude(self, m):
+    cp = math.hypot(m[0][0], m[1][0])
+    self.pitch = math.atan2(m[2][0], cp)
+    if cp < 1e-10:
+      self.roll = 0.0
+      self.hdg = math.atan2(-m[0][1], m[1][1]) % (2 * math.pi)
+    else:
+      self.roll = math.atan2(-m[2][1], m[2][2])
+      self.hdg = math.atan2(m[1][0], m[0][0]) % (2 * math.pi)
+
+  # Integrate the physical acceleration in the old body frame, then
+  # re-express the velocity in the new body frame. This is a finite-step
+  # equivalent of dv_body/dt = F_body/m - omega x v_body; it preserves
+  # world velocity exactly in the absence of forces (apart from rounding).
+  def integrate_motion(self):
+    dt = self.delta_t
+    old_velocity = (self.x_d, self.y_d, self.z_d)
+    velocity = (self.x_d + dt * self.x_dd,
+                self.y_d + dt * self.y_dd,
+                self.z_d + dt * self.z_dd)
+    old_attitude = self.body_to_world_matrix()
+    rotation = self.body_rotation(self.roll_d, self.pitch_d, self.yaw_d, dt)
+    attitude = self.mat_mul(old_attitude, rotation)
+    self.set_attitude(attitude)
+
+    # Transform the force-updated velocity through the OLD attitude.
+    # The new attitude changes its body components, not its world vector.
+    vn, ve, vu = self.mat_vec(old_attitude, velocity)
+
+    self.x_d, self.y_d, self.z_d = self.transpose_vec(attitude, (vn, ve, vu))
+
+    # Retain body-coordinate velocity derivatives for diagnostics and
+    # the existing (approximate) turn coordinator.
+    self.x_dd = (self.x_d - old_velocity[0]) / dt
+    self.y_dd = (self.y_d - old_velocity[1]) / dt
+    self.z_dd = (self.z_d - old_velocity[2]) / dt
+
+    self.n_world += dt * vn
+    self.e_world += dt * ve
+    self.z_d_world = vu
+    self.z_world += dt * vu
+
+  # Advance the engine and fuel system at the physics timestep.
+  def update_engine(self):
+    self.update_airspeeds()
+    fuel = self.fuel_left + self.fuel_right
+    self.rpm, self.thrust, self.fuel_flow, self.egt = self.engine.update(
+        self.x_d, self.throttle, self.mixture, self.starter, self.rho,
+        self.z_world, fuel)
+    self.starter = False
+
+    # Integrate mass flow over simulated time and convert kg to litres.
+    # Both tanks feed the engine; use the other tank when one runs dry.
+    burn = convert.lbstokgs(self.fuel_flow) * self.delta_t / (3600 * self.fuel_density)
+    left = min(self.fuel_left, burn / 2)
+    right = min(self.fuel_right, burn - left)
+    left = min(self.fuel_left, burn - right)
+    self.fuel_left = max(0.0, self.fuel_left - left)
+    self.fuel_right = max(0.0, self.fuel_right - right)
+
   # Update simulation one time step
   def update(self):
  
     fuel_mass = (self.fuel_left + self.fuel_right) * self.fuel_density
     self.mass = self.empty_mass + self.pax_mass + fuel_mass
  
-     # Variation of air density with altitude
-    # en.wikipedia.org/wiki/Density_of_air
-    self.rho = self.rho_0 * math.exp(-self.z_world / 10400)
-    self.tas = math.sqrt(self.rho_0 / self.rho) * self.x_d
-  
-    vel = math.sqrt(self.x_d * self.x_d + self.z_d * self.z_d)
-    if (vel < 0.1):
+    # Velocities already lie in body axes (x forward, y right, z up).
+    # In still air they are also the air-relative velocity components.
+    vel_xz = self.update_airspeeds()
+    if self.tas < 0.1:
       self.alpha = 0.0
+      self.beta = 0.0
     else:
-      self.alpha = math.acos(self.x_d / vel) * (-1 if self.z_d > 0 else +1) + self.pitch
+      self.alpha = math.atan2(-self.z_d, self.x_d)
+      self.beta = math.atan2(self.y_d, vel_xz)
     print(f"\nt (sec)     :  {self.t:f}")
     print(f"Orientation :  {convert.radtodeg(self.roll):.1f}, {convert.radtodeg(self.pitch):.1f}, {convert.radtodeg(self.hdg):.1f}")
-    print(f"IAS (kts)   :  {convert.speedtoknots(self.x_d):.1f}")
+    print(f"IAS (kts)   :  {convert.speedtoknots(self.ias):.1f}")
     print(f"TAS (kts)   :  {convert.speedtoknots(self.tas):.1f}")
     print(f"Alt (ft)    :  {convert.metrestofeet(self.z_world):.0f}")
     print(f"RoC (fpm)   :  {convert.speedtofeetpermin(self.z_d_world):.0f}")
     print(f"AoA (deg)   :  {convert.radtodeg(self.alpha):.1f}")
+    print(f"Beta (deg)  :  {convert.radtodeg(self.beta):.1f}")
     
     #(CoL, CoD) = self.calc_coefficients()
     #print(f"OLD CoL, CoD     :  {CoL:.3f}, {CoD:.3f}")
     (CoL, CoD, CoM) = self.lookup_coefficients()
-    print(f"CoL, CoD, CoM    :  {CoL:.3f}, {CoD:.3f}, {CoM:.3f}")
-  
-    q = self.x_d * self.x_d * self.rho / 2  # 'Dynamic pressure'
-  
-    #
-    # Note: We are computing forces and accelerations in the aircraft frame of reference,
-    # which is non-inertial.  We will correct for this further down ...
-    #
-  
-    # Linear forces in aircraft frame of reference
-    L           = CoL * q * self.wing_area # Lift
-    D_induced   = CoD * q * self.wing_area # Induced drag
-    D_parasitic = self.CoD_para * q        # Parasitic drag
-    D_x         = D_induced + D_parasitic  # Total drag in x direction
-    W           = self.mass * self.g       # Weight
-    if self.x_d < 0: # Drag in opposite direction to velocity (handles weird backwards case)
-      D_x = -D_x
-  
-    print(f"Forces      :  L={L:.1f}, W={W:.1f}, T={self.thrust:.1f}, D=({D_x:.1f})")
-    print(f"            :  D_induced={D_induced:.1f}, D_parasitic={D_parasitic:.1f}")
-  
-    # Linear accelerations in aircraft frame of reference
-    # x_dd is along the aircraft's axis, positive towards nose
-    # y_dd is across the wingspan, positive to the starboard wingtip
-    # z_dd is in the direction of the lift vector
-    self.x_dd = (self.thrust - D_x - W * math.sin(self.pitch)) / self.mass
-    self.y_dd = (W * math.cos(self.pitch) * math.sin(self.roll)) / self.mass
-    self.z_dd = (L - W * math.cos(self.pitch) * math.cos(self.roll)) / self.mass
-  
-    #
-    # Angular acceleration due to control inputs, in aircraft frame of reference
-    #
-  
-    # Roll angular acceleration ...
-    self.roll_dd = (self.roll_ail_sens * self.aileron +              # Proportional to aileron position
-                    self.roll_rudd_sens * self.rudder -              # Proportional to rudder position
-                    self.roll_drag * self.roll_d -                   # Roll-drag (limits rate of roll acceleration)
-                    self.roll_stab * self.roll                       # Roll stability due to dihedral
-                    ) * q / self.roll_moi                            # Acceleration proportional to dynamic pressure
- 
-    # Pitch angular acceleration ...
-    self.pitch_dd = (CoM * self.wing_area * self.mac +               # Due to CoM of wing and horiz stab
-                     self.pitch_elev_sens * self.elevator -          # Proportional to elevator position
-                     self.pitch_drag * self.pitch_d                  # Pitch-drag (limits rate of pitch acceleration)
-                     ) * q / self.pitch_moi                          # Acceleration proportional to dynamic pressure
-  
-    # If autorudder is True, and we are airborne, automatically set rudder to make a balanced turn
-    if self.autorudder == True and self.x_d > 1e-3 and self.z_world > 10:
-      yaw_d_target = self.y_dd / self.x_d                            # Target yaw_d for coordinated turn
-      yaw_dd_target = (yaw_d_target - self.yaw_d) / self.delta_t     # Target yaw_dd to hit yaw_d in next sim interval
-  
-      # Compute target rudder input by rearranging expression for yaw_dd below
-      # to make the rudder input the subject
-      self.rudder = ((yaw_dd_target * self.yaw_moi) /
-                q + self.yaw_adverse * self.roll_d + self.yaw_drag * self.yaw_d) / self.yaw_rudd_sens
-      if self.rudder > 1.0:
-        self.rudder = 1.0
-      if self.rudder < -1.0:
-        self.rudder = -1.0
-  
-    # Yaw angular acceleration ...
-    self.yaw_dd = (self.yaw_rudd_sens * self.rudder -    # Proportional to rudder input
-                   self.yaw_adverse * self.roll_d -      # Inversely proportional to roll rate (adverse yaw)
-                   self.yaw_drag * self.yaw_d            # Yaw-drag (limits rate of yaw acceleration)
-                   ) * q / self.yaw_moi                  # Acceleration proportional to dynamic pressure
+    # Ground effect depends on wing altitude and bank, not wheel state.
+    # Apply to the static lift/drag polar before adding tail/rate/propwash
+    # derivatives so those existing effects are not multiplied twice.
+    ge = self.ground_effect.evaluate(
+        self.z_world, self.body_to_world_matrix(), self.wingspan,
+        self.wing_area, self.mac, self.alpha, self.beta, CoL) if (
+        self.ground_effect_enabled) else ground_effect.GroundEffect(self.z_world, 1.)
+    CoL += ge.dcl
+    CoD += ge.dcd
+    CoM += ge.dcm
+    print(f"Ground effect: wing h={ge.wing_height:.2f} m "
+          f"induced factor={ge.induced_factor:.3f} "
+          f"dCL={ge.dcl:+.3f} dCD={ge.dcd:+.3f} dCm={ge.dcm:+.3f}")
+    phat, qhat, rhat = self.nondimensional_rates()
+    da, de, dr = self.control_deflections()
 
-    # Effect of sideslip y_d on tailfin
-    # This is the weathervane effect where the aircraft tends to yaw
-    # into the oncoming wind.  Also causes roll-yaw coupling.
-    sideslip_yaw_dd = self.y_d * self.y_d * self.rho * self.yaw_sideslip
-    if self.y_d > 0:
-      self.yaw_dd += sideslip_yaw_dd
-    else:
-      self.yaw_dd -= sideslip_yaw_dd
-  
+    # Nonlinear static tables plus linear perturbations around normal flight.
+    # Do not add CL_alpha or Cm_alpha again: these are in the static tables.
+    CoL += self.CL_q * qhat + self.CL_de * de
+    CoD = max(0.0, CoD + self.CD_de * de)
+    CoM += self.Cm_q * qhat + self.Cm_de * de
+
+    # Side-force and moment coefficients before the rudder contribution.
+    CY = self.CY_beta * self.beta + self.CY_p * phat + self.CY_r * rhat + self.CY_da * da
+    Cl = self.Cl_beta * self.beta + self.Cl_p * phat + self.Cl_r * rhat + self.Cl_da * da + ge.droll
+    Cn = self.Cn_beta * self.beta + self.Cn_p * phat + self.Cn_r * rhat + self.Cn_da * da + ge.dyaw
+
+    q = 0.5 * self.rho * self.tas * self.tas  # Dynamic pressure
+    qS = q * self.wing_area
+    qSb = qS * self.wingspan
+    L = CoL * qS
+    D = CoD * qS
+    W = self.mass * self.g
+
+    # Propeller/airframe coupling. Transform the simulator's up-positive
+    # velocity to down-positive for conventional aircraft moment signs.
+    diameter = self.engine.prop.diameter
+    pp, py = self.coupling.p_factor(self.thrust, self.rpm, diameter,
+                                     self.x_d, self.y_d, -self.z_d)
+    gp, gy = self.coupling.gyro_moments(
+        self.engine.moi*convert.rpmtoradpersecond(self.rpm),
+        self.pitch_d, self.yaw_d)
+    wash, wash_dr = self.coupling.tail_wash(
+        self.thrust, self.engine.prop_torque, diameter, self.rho,
+        self.x_d, self.y_d, -self.z_d, self.pitch_d, self.yaw_d, de,
+        self.wing_area, self.mac, self.wingspan,
+        self.CL_de, self.Cm_de, self.CY_dr, self.Cl_dr, self.Cn_dr)
+    roll_extra = self.engine.roll_reaction + wash.roll
+    pitch_extra = pp + gp + wash.pitch
+    yaw_extra = py + gy + wash.yaw
+    print(f"Prop moments: torque={self.engine.roll_reaction:.1f} "
+          f"P-factor(P,Y)=({pp:.1f},{py:.1f}) gyro(P,Y)=({gp:.1f},{gy:.1f}) "
+          f"wash(R,P,Y)=({wash.roll:.1f},{wash.pitch:.1f},{wash.yaw:.1f}) Nm")
+
+    # Euler rigid-body equations for principal moments of inertia.
+    roll_inertia = (self.pitch_moi - self.yaw_moi) * self.pitch_d * self.yaw_d / self.roll_moi
+    pitch_inertia = (self.yaw_moi - self.roll_moi) * self.yaw_d * self.roll_d / self.pitch_moi
+    yaw_inertia = (self.roll_moi - self.pitch_moi) * self.roll_d * self.pitch_d / self.yaw_moi
+
+    # Autorudder: y_dot = Fy/m - yaw_d*x_d - roll_d*z_d.
+    # Solve for rudder deflection, allowing for its influence on BOTH side
+    # force and yawing moment. The target is yaw_dd=(r_target-r)/tau.
+    if self.autorudder and self.x_d > 1e-3 and self.z_world > 10 and q > 1e-6:
+      cb = vel_xz / self.tas
+      sb = self.y_d / self.tas
+      y_dd_base = (-D * sb + qS * CY * cb + wash.fy
+                   + W * math.cos(self.pitch) * math.sin(self.roll)) / self.mass
+      r_target = (y_dd_base - self.roll_d * self.z_d
+                  + self.y_d / self.autorudder_slip_tau) / self.x_d
+      rdot_base = (qSb * Cn + yaw_extra) / self.yaw_moi + yaw_inertia
+      rdot_dr = (qSb * self.Cn_dr + wash_dr.yaw) / self.yaw_moi
+      rtarget_dr = (qS * self.CY_dr * cb + wash_dr.fy) / (self.mass * self.x_d)
+      tau = self.autorudder_yaw_tau
+      denom = tau * rdot_dr - rtarget_dr
+      if abs(denom) > 1e-9:
+        dr = (r_target - self.yaw_d - tau * rdot_base) / denom
+        dr = max(-self.rudder_max, min(self.rudder_max, dr))
+        self.rudder = -dr / self.rudder_max
+
+    CY += self.CY_dr * dr
+    Cl += self.Cl_dr * dr
+    Cn += self.Cn_dr * dr
+    print(f"CoL, CoD, CoM    :  {CoL:.3f}, {CoD:.3f}, {CoM:.3f}")
+    print(f"CY, Cl, Cn       :  {CY:.3f}, {Cl:.3f}, {Cn:.3f}")
+
+    # Aerodynamic forces in wind axes, transformed to body axes.
+    Y = qS * CY
+    Fx, Fy, Fz = self.resolve_aero_forces(L, D, Y, vel_xz)
+    Fy += wash.fy + wash_dr.fy * dr
+    Fz += wash.fz
+    print(f"Forces      :  L={L:.1f}, W={W:.1f}, T={self.thrust:.1f}, D={D:.1f}, Y={Y:.1f}")
+    print(f"Body aero   :  Fx={Fx:.1f}, Fy={Fy:.1f}, Fz={Fz:.1f}")
+
+    self.x_dd = (self.thrust + Fx - W * math.sin(self.pitch)) / self.mass
+    self.y_dd = (Fy + W * math.cos(self.pitch) * math.sin(self.roll)) / self.mass
+    self.z_dd = (Fz - W * math.cos(self.pitch) * math.cos(self.roll)) / self.mass
+
+    # Aerodynamic moments, plus rigid-body inertial coupling.
+    self.roll_dd = (qSb * Cl + roll_extra + wash_dr.roll * dr) / self.roll_moi + roll_inertia
+    self.pitch_dd = (qS * self.mac * CoM + pitch_extra) / self.pitch_moi + pitch_inertia
+    self.yaw_dd = (qSb * Cn + yaw_extra + wash_dr.yaw * dr) / self.yaw_moi + yaw_inertia
+
     print(f"Ang Accels  :  R={self.roll_dd:.2f}, P={self.pitch_dd:.2f}, Y={self.yaw_dd:.2f}")
   
-    if self.handle_ground(D_x) == False:
+    if self.handle_ground() == False:
       print('Bailing out')
       pygame.quit()
       sys.exit()
@@ -443,65 +640,14 @@ class Airplane:
     self.pitch_d = self.pitch_d + self.delta_t * self.pitch_dd
     self.yaw_d   = self.yaw_d   + self.delta_t * self.yaw_dd
   
-    # Now to correct for the non-inertial frame of the aircraft, we have to account for
-    # centrifugal and coriolis terms.  I believe coriolis can be ignored (for a low
-    # performance aircraft like a Cessna).  I also think we can ignore the along track
-    # effect on x_dd.  So ... just centrifugal term for yaw and pitch. 
-    self.y_dd -= self.yaw_d * self.x_d   # y_dd is now just any remaining slideslip after turn taken into account
-    self.z_dd -= self.pitch_d * self.x_d # z_dd is now remaining amount after pitch rate taken into account
-  
-    # Integrate angular rates to angles in world coordinates
-    # ie: Compute roll, pitch, heading
-    self.roll  += self.delta_t * self.roll_d
-    self.pitch += (self.pitch_d * math.cos(self.roll) - self.yaw_d   * math.sin(self.roll)) * self.delta_t
-    self.hdg   += (self.yaw_d   * math.cos(self.roll) + self.pitch_d * math.sin(self.roll)) * self.delta_t
-  
-    # Handle pitch crossing +/- 90 degrees
-    if self.pitch > math.pi / 2 or self.pitch < -math.pi / 2:
-      self.pitch = math.pi - self.pitch
-      self.roll += math.pi
-      self.hdg += math.pi
-  
-    # Clamp angles to normal range
-    self.roll   = (self.roll + math.pi) % (math.pi * 2) - math.pi
-    self.pitch  = (self.pitch + math.pi) % (math.pi * 2) - math.pi
-    self.hdg    = self.hdg % (math.pi * 2)
-  
+    # Integrate attitude, velocity and position consistently.
+    self.integrate_motion()
+
     print(f"Accels      :  X={self.x_dd:.2f}, Y={self.y_dd:.2f}, Z={self.z_dd:.2f}")
-  
-    # Integrate linear accelerations to linear rates
-    self.x_d = self.x_d + self.delta_t * self.x_dd
-    self.y_d = self.y_d + self.delta_t * self.y_dd
-    self.z_d = self.z_d + self.delta_t * self.z_dd
-  
     print(f"Speeds      :  {self.x_d:.2f}, {self.y_d:.2f}, {self.z_d:.2f}")
-    
-    # Don't go backwards!
-    if self.z_d_world > 0.1 and self.x_d <= 0.0:
-      self.x_d = 10.0 # Enough speed for some elevator effectiveness so we don´t deep stall
-  
-    # Integrate linear rates to displacements in world coordinates
-    # Compute x, y, z in world coordinates
-    # Math from en.wikipedia.org/wiki/Rotation_matrix
-    mpitch = -self.pitch
-    self.n_world = self.n_world + self.delta_t * (self.tas * (math.cos(self.hdg) * math.cos(mpitch)) +
-                                   self.y_d * (math.cos(self.hdg) * math.sin(mpitch) * math.sin(self.roll) -
-                                          math.sin(self.hdg) * math.cos(self.roll)) +
-                                   self.z_d * (math.cos(self.hdg) * math.sin(mpitch) * math.cos(self.roll) +
-                                          math.sin(self.hdg) * math.sin(self.roll)))
-    self.e_world = self.e_world + self.delta_t * (self.tas * (math.sin(self.hdg) * math.cos(mpitch)) +
-                                   self.y_d * (math.sin(self.hdg) * math.sin(mpitch) * math.sin(self.roll) +
-                                          math.cos(self.hdg) * math.cos(self.roll)) +
-                                   self.z_d * (math.sin(self.hdg) * math.sin(mpitch) * math.cos(self.roll) -
-                                          math.cos(self.hdg) * math.sin(self.roll)))
-    self.z_d_world = (self.tas * (-math.sin(mpitch)) -
-                 self.y_d * (math.cos(mpitch) * math.sin(self.roll)) +
-                 self.z_d * (math.cos(mpitch) * math.cos(self.roll)))
-    self.z_world = self.z_world + self.delta_t * self.z_d_world
-  
+
     self.t = self.t + self.delta_t
-  
-    self.z_world = self.z_world if self.z_world > 0 else 0.0
+
 
   def run(self):
     clock = pygame.time.Clock()
@@ -541,7 +687,8 @@ class Airplane:
             elif event.key == pygame.K_h:
               self.e_world += self.slew_metres
             elif event.key == pygame.K_MINUS:
-              self.z_world -= self.slew_metres
+              self.z_world = max(self.gear.initial_height(self.mass),
+                                 self.z_world - self.slew_metres)
             elif event.key == pygame.K_EQUALS:
               self.z_world += self.slew_metres
             elif event.key == pygame.K_r:
@@ -573,7 +720,10 @@ class Airplane:
               if self.aileron > -1.0:
                 self.aileron -= 0.05
             elif event.key == pygame.K_g:
-              self.aileron = 0.0
+              if event.mod & pygame.KMOD_CTRL:
+                self.elevator = 0.0  # Centre the pilot input, not the trim
+              else:
+                self.aileron = 0.0
             elif event.key == pygame.K_h:
               if self.aileron < +1.0:
                 self.aileron += 0.05
@@ -584,11 +734,11 @@ class Airplane:
               if self.throttle < 1.0:
                 self.throttle += 0.02
             elif event.key == pygame.K_r:
-              self.trimalpha -= 0.001
-              print('trim ', convert.radtodeg(self.trimalpha))
+              self.adjust_trim(-self.trim_step)  # Nose-down trim
+              print(f"Trim (deg)  : {convert.radtodeg(self.elevator_trim):+.2f}")
             elif event.key == pygame.K_v:
-              self.trimalpha += 0.001
-              print('trim ', convert.radtodeg(self.trimalpha))
+              self.adjust_trim(self.trim_step)   # Nose-up trim
+              print(f"Trim (deg)  : {convert.radtodeg(self.elevator_trim):+.2f}")
             elif event.key == pygame.K_s: # Ctrl-S to turn on slew_mode
               if event.mod & pygame.KMOD_LCTRL:
                 self.slew_mode = True
@@ -618,6 +768,10 @@ class Airplane:
             self.pbrake = True if self.pbrake == False else False
           elif event.key == pygame.K_SPACE:
             self.brake = True
+          elif event.key == pygame.K_COMMA:
+            self.brake_left = True
+          elif event.key == pygame.K_PERIOD:
+            self.brake_right = True
           elif event.key == pygame.K_s:
             if event.mod & pygame.KMOD_LCTRL == False:
               self.starter = True
@@ -649,27 +803,28 @@ class Airplane:
         if event.type == pygame.KEYUP:
           if event.key == pygame.K_SPACE:
             self.brake = False
+          elif event.key == pygame.K_COMMA:
+            self.brake_left = False
+          elif event.key == pygame.K_PERIOD:
+            self.brake_right = False
 
       t1 = pygame.time.get_ticks() 
 
       if self.slew_mode == False:
-        (self.rpm, self.thrust, self.fuel_flow, self.egt) = self.engine.update(self.tas, self.throttle, self.mixture, self.starter, self.rho, self.z_world, self.fuel_left + self.fuel_right)
-        self.starter = False
-
-        ff = convert.lbstokgs(self.fuel_flow) / (60 * 60) # kg/s
-        self.fuel_left  -= (ff / 2) / self.fuel_density
-        self.fuel_right -= (ff / 2) / self.fuel_density
-
-        t2 = pygame.time.get_ticks() 
+        t2 = pygame.time.get_ticks()
         for i in range(0, self.intervals_per_frame):
+          self.update_engine()
           self.update()
       else:
         t2 = t1
 
+      # Refresh air data after the last physics substep (also in slew mode).
+      self.update_airspeeds()
       t3 = pygame.time.get_ticks() 
-      steam.draw(self.roll, self.pitch, self.hdg, self.yaw_d, self.x_d, self.z_world, self.z_d_world,
+      steam.draw(self.roll, self.pitch, self.hdg, self.yaw_d, self.ias, self.z_world, self.z_d_world,
                  self.aileron, self.elevator, self.rudder, self.throttle, self.mixture, self.flap, self.autorudder,
-                 self.y_dd, self.alpha, self.rpm, self.fuel_flow, self.egt, self.fuel_left, self.fuel_right)
+                 self.y_dd, self.alpha, self.rpm, self.fuel_flow, self.egt, self.fuel_left, self.fuel_right,
+                 elevator_trim=self.elevator_trim)
 
       t4 = pygame.time.get_ticks() 
       wrld.show(self.n_world, self.e_world, self.z_world, -self.roll, -self.pitch, -self.hdg, self.zoom, self.viewangle)

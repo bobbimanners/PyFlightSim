@@ -124,7 +124,7 @@ class World:
   # north,east,alt is camera pos
   def project_point(self, x, y, z, north, east, alt, horizon = False):
 
-    alt += 3 # Viewpoint above the ground
+    alt += 0.7 # Approximate pilot eye height above aircraft CG
 
     if horizon == False:
 

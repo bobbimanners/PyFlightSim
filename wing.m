@@ -282,13 +282,38 @@ clean_lift_resampled = clean_lift_resampled * scale_factor;
 tailoff_lift_resampled = tailoff_lift_resampled * scale_factor;
 flap30_lift_resampled = flap30_lift_resampled * scale_factor;
 
-% Min Coefficient of Drag ought to be about 0.006
-% Per http://airfoiltools.com/airfoil/details?airfoil=naca2412-il
-scale_factor = 0.006 / min(clean_drag_resampled);
-printf("Scaling drag by %f\n", scale_factor)
-clean_drag_resampled = clean_drag_resampled * scale_factor;
-tailoff_drag_resampled = tailoff_drag_resampled * scale_factor;
-flap30_drag_resampled = flap30_drag_resampled * scale_factor;
+% Full-aircraft drag polar calibrated to References/c172.pdf, pp. 11-12
+% (Skyhawk II/100 performance estimate). Do NOT scale whole-aircraft drag
+% to the minimum drag of a 2D airfoil or add a second fuselage term.
+span = 11.0;
+area = 16.17;
+aspect_ratio = span^2 / area;
+oswald_efficiency = 0.70;
+CD0 = 0.0341;
+k = 1 / (pi * oswald_efficiency * aspect_ratio);
+
+% Preserve the existing lift and moment tables, including the unscaled
+% flap lift delta. Estimate a flap profile-drag increment from the CFD
+% drag delta at alpha=0 after allowing for the additional induced drag.
+CL_flaps = clean_lift_resampled + flap30_lift_delta;
+izero = 181;
+CD0_flaps_delta = max(0, flap30_drag_delta(izero) - k * ...
+    (CL_flaps(izero)^2 - clean_lift_resampled(izero)^2));
+CD_clean_polar = CD0 + k * clean_lift_resampled.^2;
+CD_flap_polar = CD0 + CD0_flaps_delta + k * CL_flaps.^2;
+
+% Smoothly blend the pre-stall polar into the original, unscaled CFD
+% drag at high angles. The quadratic polar alone is not valid post-stall.
+blend = min(1, max(0, (abs(-180:180) - 10) / 10));
+blend = blend.^2 .* (3 - 2 * blend);
+CD_clean_cfd = clean_drag_resampled;
+CD_flap_cfd = clean_drag_resampled + flap30_drag_delta;
+clean_drag_resampled = (1 - blend) .* CD_clean_polar + blend .* CD_clean_cfd;
+CD_flap = (1 - blend) .* CD_flap_polar + blend .* CD_flap_cfd;
+flap30_drag_delta = CD_flap - clean_drag_resampled;
+
+printf("Drag polar: CD0=%f, k=%f, flap CD0 increment=%f\n", ...
+       CD0, k, CD0_flaps_delta)
 
 figure
 hold on

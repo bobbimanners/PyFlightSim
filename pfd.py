@@ -125,7 +125,7 @@ class PFD:
       self.pfdimgbuf.blit(rtext, textRect)
   
   # Draw PFD.  Main entry point.
-  def draw(self, roll, pitch, hdg, yaw_d, x_d, z_world, z_d_world,
+  def draw(self, roll, pitch, hdg, yaw_d, ias, z_world, z_d_world,
            aileron, elevator, rudder, throttle, autorudder, y_dd, alpha):
     (w, h) = self.size
     h *= 6/7 # Leave space for compass rose at bottom
@@ -199,7 +199,7 @@ class PFD:
     pygame.draw.rect(self.pfdimgbuf, self.black, (w-r50, 0, r50, h))
   
     # ASI, altimeter, rate of climb
-    text = self.font32.render(f"{int(convert.speedtoknots(x_d)):03d}",
+    text = self.font32.render(f"{int(convert.speedtoknots(ias)):03d}",
                               True, self.white, self.black)
     textRect = text.get_rect()
     textRect.center = (r50, h/2)

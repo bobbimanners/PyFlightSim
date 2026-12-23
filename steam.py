@@ -516,12 +516,23 @@ class Steam:
       textRect = text.get_rect()
       textRect.center = (x + size*0.8, y + size * 0.05)
       self.imgbuf.blit(text, textRect)
-    
+
+    # Elevator trim indication below the stick/rudder position display.
+    trim_deg = convert.radtodeg(self.elevator_trim)
+    if abs(trim_deg) < 0.005:
+      label = "TRIM NEUTRAL"
+    else:
+      direction = "UP" if trim_deg > 0 else "DN"
+      label = f"TRIM {direction} {abs(trim_deg):.2f}°"
+    text = self.font24.render(label, True, self.white, self.black)
+    textRect = text.get_rect()
+    textRect.midtop = (x + size / 2, y + size + border + self.rescale_y(6))
+    self.imgbuf.blit(text, textRect)
 
   # Draw Steam Panel.  Main entry point.
-  def draw(self, roll, pitch, hdg, yaw_d, x_d, z_world, z_d_world,
+  def draw(self, roll, pitch, hdg, yaw_d, ias, z_world, z_d_world,
            aileron, elevator, rudder, throttle, mixture, flap, autorudder, y_dd, alpha,
-           rpm, fuel_flow, egt, fuel_left, fuel_right):
+           rpm, fuel_flow, egt, fuel_left, fuel_right, elevator_trim=0.0):
     (w, h) = self.size
 
     self.roll      = roll
@@ -529,7 +540,7 @@ class Steam:
     self.hdg       = hdg
     self.turnrate  = yaw_d
     self.sideslip  = y_dd
-    self.airspeed  = convert.speedtoknots(x_d)
+    self.airspeed  = convert.speedtoknots(ias)
     self.roc       = convert.speedtofeetpermin(z_d_world)
     self.altitude  = convert.metrestofeet(z_world)
     self.rpm       = rpm
@@ -540,6 +551,7 @@ class Steam:
 
     self.aileron    = aileron
     self.elevator   = elevator
+    self.elevator_trim = elevator_trim
     self.rudder     = rudder
     self.throttle   = throttle
     self.mixture    = mixture
